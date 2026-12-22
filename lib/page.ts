@@ -10,7 +10,13 @@ export interface JumpTarget {
   /** 期望的行内容，仅用于核对 */
   text: string;
 }
-export interface JumpResult { ok: boolean; steps: string[]; ms: number; textOk?: boolean; followOk?: boolean; reason?: string }
+export interface JumpResult { ok: boolean; steps: string[]; ms: number; textOk?: boolean; canReturn?: boolean; skipped?: boolean; reason?: string }
+
+/** 用户当前位置：视野中央的行，以及 diff 内的选区。 */
+export interface Loc {
+  hash: string; side: 'old' | 'new'; no: number | null;
+  selection?: { hash: string; from: number; to: number; text: string };
+}
 
 const FILE = 'diff-file, .diff-file';
 // checkVisibility 能识别收起的 <details>：其内部元素仍有坐标，getClientRects 会误判为可见
@@ -60,11 +66,109 @@ function expand(file: HTMLElement): string | null {
   return '展开文件';
 }
 
-/** 视野内的文件，按可见高度降序；第一个即「当前文件」。 */
-export function filesInView(): string[] {
-  return [...document.querySelectorAll<HTMLElement>(FILE)]
-    .map((e) => { const r = e.getBoundingClientRect(); return { id: e.id, h: Math.min(r.bottom, innerHeight) - Math.max(r.top, 0) }; })
-    .filter((x) => x.h > 0).sort((a, b) => b.h - a.h).map((x) => x.id);
+/** 当前文件：视野内可见高度最大的文件。 */
+function currentFile(): HTMLElement | null {
+  let best: HTMLElement | null = null, h = 0;
+  for (const e of document.querySelectorAll<HTMLElement>(FILE)) {
+    const r = e.getBoundingClientRect();
+    if (r.top > innerHeight) { if (best) break; continue; }
+    const v = Math.min(r.bottom, innerHeight) - Math.max(r.top, 0);
+    if (v > h) { h = v; best = e; }
+  }
+  return best;
+}
+const ROW = 'tr[data-hunk-lines], [id]';
+function rowOf(el: Element | null): HTMLElement | null {
+  for (let e = el?.closest<HTMLElement>(ROW) ?? null; e; e = e.parentElement?.closest<HTMLElement>(ROW) ?? null) {
+    if (e.matches('tr[data-hunk-lines]') || /^[0-9a-f]{40}_\d+_\d+$/.test(e.id)) return e;
+  }
+  return null;
+}
+function lineOf(row: HTMLElement): { side: 'old' | 'new'; no: number } | null {
+  const get = (s: string) => Number(row.querySelector<HTMLElement>(`[data-position="${s}"] [data-line-number]`)?.dataset.lineNumber) || 0;
+  const n = get('new'), o = get('old');
+  if (n) return { side: 'new', no: n };
+  if (o) return { side: 'old', no: o };
+  const m = row.id.match(/_(\d+)$/); // 旧版页面只取新侧行号
+  return m ? { side: 'new', no: +m[1]! } : null;
+}
+function rowAtCenter(file: HTMLElement): HTMLElement | null {
+  const r = file.getBoundingClientRect();
+  const top = Math.max(r.top, 0), bottom = Math.min(r.bottom, innerHeight), x = r.left + Math.min(r.width / 2, 300);
+  for (const k of [0.5, 0.4, 0.6, 0.25, 0.75, 0.9]) {
+    const row = rowOf(document.elementFromPoint(x, top + (bottom - top) * k));
+    if (row && file.contains(row)) return row;
+  }
+  return null;
+}
+function readSelection(): Loc['selection'] {
+  const s = getSelection();
+  if (!s || s.isCollapsed || !s.rangeCount) return;
+  const range = s.getRangeAt(0);
+  const el = (n: Node) => (n instanceof Element ? n : n.parentElement);
+  const file = el(range.startContainer)?.closest<HTMLElement>(FILE);
+  if (!file || !file.contains(range.endContainer)) return;
+  let rows = [...file.querySelectorAll<HTMLElement>('tr[data-hunk-lines]')].filter((r) => range.intersectsNode(r));
+  if (!rows.length) rows = [...new Set([rowOf(el(range.startContainer)), rowOf(el(range.endContainer))])].filter((r): r is HTMLElement => !!r);
+  const nos = rows.map(lineOf).filter((x): x is { side: 'old' | 'new'; no: number } => !!x);
+  const text = s.toString().slice(0, 20_000);
+  if (!nos.length || !text.trim()) return;
+  const main = nos.some((x) => x.side === 'new') ? nos.filter((x) => x.side === 'new') : nos;
+  return { hash: file.id, from: Math.min(...main.map((x) => x.no)), to: Math.max(...main.map((x) => x.no)), text };
+}
+export function locate(): Loc | null {
+  const file = currentFile();
+  const selection = readSelection();
+  if (!file) return null;
+  const row = rowAtCenter(file);
+  const line = row && lineOf(row);
+  return { hash: file.id, side: line?.side ?? 'new', no: line?.no ?? null, ...(selection && { selection }) };
+}
+
+// ---- 用户滚动感知与返回 ----
+let lastUserScroll = 0, jumpedAt = 0;
+let origin: { hash: string; row: HTMLElement; side: 'old' | 'new'; no: number; top: number } | null = null;
+export function watchUserScroll() {
+  const mark = () => { lastUserScroll = Date.now(); };
+  const opt = { capture: true, passive: true } as const;
+  addEventListener('wheel', mark, opt);
+  addEventListener('touchmove', mark, opt);
+  addEventListener('keydown', (e) => { if (/^(Arrow|Page|Home|End| )/.test(e.key)) mark(); }, opt);
+  // 点在滚动条上时，事件目标就是滚动容器本身
+  addEventListener('pointerdown', (e) => { const el = e.target; if (el instanceof HTMLElement && el.scrollHeight > el.clientHeight + 1 && e.offsetX >= el.clientWidth) mark(); }, opt);
+}
+function scroller(el: HTMLElement): Element {
+  for (let p = el.parentElement; p; p = p.parentElement) {
+    if (p.scrollHeight > p.clientHeight + 1 && /auto|scroll|overlay/.test(getComputedStyle(p).overflowY) && p !== document.body) return p;
+  }
+  return document.scrollingElement ?? document.documentElement;
+}
+function rememberOrigin() {
+  const file = currentFile(), row = file && rowAtCenter(file), line = row && lineOf(row);
+  if (row && line) origin = { hash: file.id, row, ...line, top: row.getBoundingClientRect().top };
+}
+export async function goBack(): Promise<boolean> {
+  const o = origin;
+  if (!o) return false;
+  origin = null;
+  const find = () => {
+    const file = document.getElementById(o.hash);
+    if (!file) return null;
+    if (o.row.isConnected) return o.row;
+    return file.querySelector(`[data-position="${o.side}"] [data-line-number="${o.no}"]`)?.closest<HTMLElement>('tr') ?? null;
+  };
+  let row = find();
+  if (!row) { // 逐个文件模式：先切回原文件
+    document.querySelector<HTMLElement>(`[data-file-row="${o.hash}"]`)?.click();
+    row = await waitFor(find, 10_000);
+  }
+  if (!row) return false;
+  for (let i = 0; i < 4; i++) { // 懒渲染会改变高度，多校正几次
+    row.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+    scroller(row).scrollBy({ top: row.getBoundingClientRect().top - o.top, behavior: 'instant' });
+    await new Promise((res) => setTimeout(res, 80));
+  }
+  return true;
 }
 
 function highlight(el: HTMLElement) {
@@ -83,11 +187,15 @@ export function lineUrl(diffsUrl: string, t: JumpTarget, rapid: boolean): string
   return u.href;
 }
 
-export async function jump(t: JumpTarget): Promise<JumpResult> {
+/** idleSince：用户在此时刻之后滚动过，则放弃（用于自动跳转）。 */
+export async function jump(t: JumpTarget, idleSince?: number): Promise<JumpResult> {
   const t0 = performance.now();
   const steps: string[] = [];
   const done = (r: Omit<JumpResult, 'steps' | 'ms'>): JumpResult => ({ ...r, steps, ms: Math.round(performance.now() - t0) });
 
+  if (idleSince && lastUserScroll > idleSince) return done({ ok: false, skipped: true, canReturn: !!origin });
+  // 连续跳转时保留最初的位置；用户自己滚动过则以新位置为准
+  if (!origin || !origin.row.isConnected || lastUserScroll > jumpedAt) rememberOrigin();
   if (!anyFile()) {
     const tab = document.querySelector<HTMLElement>('.diffs-tab a, a[data-action="diffs"]');
     if (tab) { tab.click(); steps.push('切换到 Changes'); }
@@ -133,21 +241,12 @@ export async function jump(t: JumpTarget): Promise<JumpResult> {
     if (now && inView) break;
     inView = now;
   }
+  jumpedAt = Date.now();
   steps.push('定位行');
   highlight(row);
   const textOk = (row.textContent ?? '').includes(t.text.trim());
   const reason = !inView ? '目标行未稳定在视野内' : !textOk ? '跳到的行内容与 diff 不符' : undefined;
-  return done({ ok: !reason, textOk, followOk: filesInView().includes(t.hash), reason });
+  return done({ ok: !reason, textOk, canReturn: !!origin, reason });
 }
 
-/** 只采集结构信息，不含代码、路径或用户名。 */
-export function domInfo() {
-  const count = (s: string) => document.querySelectorAll(s).length;
-  return {
-    renderer: document.querySelector('[data-rapid-diffs], diff-file') ? 'rapid' : count('.diff-file') ? 'legacy' : 'unknown',
-    files: count(FILE), lineNumbers: count('[data-line-number], [data-linenumber]'), treeRows: count('[data-file-row]'),
-    closed: count('details[data-file-body]:not([open])'), showChanges: count('[data-click="showChanges"]'),
-    parallel: count('.rd-hunk-lines-parallel') > 0, fileByFile: count('[data-testid="file-by-file-navigation"]') > 0,
-  };
-}
-export type DomInfo = ReturnType<typeof domInfo>;
+export const isLegacyPage = () => !document.querySelector('[data-rapid-diffs], diff-file') && !!document.querySelector('.diff-file');

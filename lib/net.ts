@@ -11,17 +11,19 @@ export function createFetcher(baseUrl: string, headers: Record<string, string> =
 }
 export type Fetcher = ReturnType<typeof createFetcher>;
 
-/** 解析 SSE，逐条产出 data 内容。 */
+/** 解析 SSE，逐条产出 data 内容；提前退出时会中断连接。 */
 export async function* sseData(res: Response): AsyncGenerator<string> {
   const reader = res.body!.getReader();
   const dec = new TextDecoder();
   let buf = '';
-  for (;;) {
-    const { done, value } = await reader.read();
-    buf += done ? dec.decode() + '\n' : dec.decode(value, { stream: true });
-    const lines = buf.split(/\r?\n/);
-    buf = lines.pop()!;
-    for (const l of lines) if (l.startsWith('data:')) yield l.slice(5).trimStart();
-    if (done) return;
-  }
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      buf += done ? dec.decode() + '\n' : dec.decode(value, { stream: true });
+      const lines = buf.split(/\r?\n/);
+      buf = lines.pop()!;
+      for (const l of lines) if (l.startsWith('data:')) yield l.slice(5).trimStart();
+      if (done) return;
+    }
+  } finally { reader.cancel().catch(() => {}); }
 }

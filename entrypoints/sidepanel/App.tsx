@@ -1,0 +1,30 @@
+import { useState, useSyncExternalStore } from 'react';
+import { Chat } from './Chat';
+import { Settings } from './Settings';
+import { store } from './store';
+
+export function App() {
+  useSyncExternalStore(store.subscribe, store.snapshot);
+  const [settings, setSettings] = useState(false);
+  if (!store.ready) return null;
+  const s = store.current, llms = store.config.llms;
+  const needSetup = !llms.length;
+  const showSettings = settings || needSetup;
+  return (
+    <div className="app">
+      <header>
+        <div className="title" title={s?.index?.title}>
+          {s ? <><b>!{s.ref.iid}</b> {s.index?.title ?? s.ref.project}</> : <b>Code Review Copilot</b>}
+        </div>
+        {llms.length > 0 && (
+          <select aria-label="当前 LLM" value={store.config.activeLlm} disabled={!!s?.abort} onChange={(e) => void store.patch({ activeLlm: e.target.value })}>
+            {llms.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+          </select>
+        )}
+        {!needSetup && <button className="ghost" aria-pressed={showSettings} onClick={() => setSettings(!settings)}>{showSettings ? '返回' : '设置'}</button>}
+      </header>
+      {showSettings ? <Settings first={needSetup} /> : <Chat />}
+      {store.toast && <div className="toast" role="status">{store.toast}</div>}
+    </div>
+  );
+}

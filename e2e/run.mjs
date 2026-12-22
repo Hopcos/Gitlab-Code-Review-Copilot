@@ -1,9 +1,12 @@
-// 用模拟 GitLab + 真实 Chromium 运行插件。LLM / MCP 使用 crc-config.local.json 中的真实内网服务。
-// 注意：模拟页面的结构是按 GitLab 已知结构编写的，不能替代在真实 GitLab 上的验证。
+// 端到端测试：模拟 GitLab + 真实 Chromium。
+//  - 交互测试使用模拟 LLM，四种页面模式并行；
+//  - 若存在 crc-config.local.json，另起浏览器用真实内网 LLM 走一遍完整提问。
+// 模拟页面依据 GitLab 19.5 源码编写，不能替代在真实 GitLab 上的验证。
+// 设置 CRC_SHOTS=目录 可保存侧边栏截图。
 import { createServer } from 'node:https';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { chromium } from 'playwright';
@@ -25,6 +28,7 @@ const files = Array.from({ length: 35 }, (_, i) => {
 });
 // 场景：r=rapid，l=legacy；parallel=并排；fbf=逐个文件；overview=从 Overview 开始；viewed=首个文件已收起
 const SCENES = { rapid: 'rapid overview viewed', parallel: 'rapid parallel', fbf: 'rapid fbf', legacy: 'legacy' };
+const IIDS = Object.fromEntries(Object.keys(SCENES).map((s, i) => [String(201 + i), s]));
 const page = (scene) => `<!doctype html><title>MR</title><style>body{margin:0}diff-file{display:block;margin-bottom:16px}tr{height:20px}.rd-diff-file[data-virtual]{content-visibility:auto;contain-intrinsic-size:auto 100px}</style><body>
 <div class="diffs-tab" style="position:fixed;right:0"><a href="#" data-action="diffs">Changes</a></div>
 <nav style="position:fixed;width:200px;height:100vh;overflow:auto"></nav>
@@ -63,64 +67,225 @@ document.querySelector('.diffs-tab a').onclick=(e)=>{e.preventDefault();start()}
 if(!has('overview'))start();
 </script>`;
 
+const F = (i) => `src/module${i}/Service${i}.ts`;
+const llmLog = [];
+let head = 'sha1', leaked = 0;
+// 模拟 LLM：根据最后一条用户消息决定行为
+async function mockLlm(req, res) {
+  let raw = '';
+  for await (const c of req) raw += c;
+  const body = JSON.parse(raw);
+  llmLog.push({ auth: req.headers.authorization, raw, body });
+  const q = body.messages.findLast((m) => m.role === 'user').content;
+  const afterTool = body.messages.at(-1).role === 'tool';
+  if (q.includes('ERR')) { res.writeHead(500, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: `upstream ${req.headers.authorization}` } })); }
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  const send = (delta, finish) => res.write(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: finish ?? null }] })}\n\n`);
+  const end = () => { res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 1234, completion_tokens: 56, prompt_tokens_details: { cached_tokens: 1000 } } })}\n\ndata: [DONE]\n\n`); res.end(); };
+  if (body.max_tokens === 1) { send({ content: 'x' }, 'length'); return end(); }
+  if (q.includes('SLOW')) { for (let i = 0; i < 100 && !res.destroyed; i++) { send({ content: `字${i} ` }); await new Promise((r) => setTimeout(r, 50)); } return end(); }
+  if (q.includes('DELAY')) await new Promise((r) => setTimeout(r, 700));
+  if (q.includes('TOOL') && !afterTool) {
+    send({ reasoning_content: '需要搜索' });
+    send({ tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'search_diff', arguments: '{"query":' } }, { index: 1, id: 'c2', type: 'function', function: { name: 'read_file', arguments: '{"path":"src/other.ts"}' } }] });
+    send({ tool_calls: [{ index: 0, function: { arguments: '"value_30_7 "}' } }] }, 'tool_calls');
+    return end();
+  }
+  for (const s of ['结论见 [[', `${F(30)}:13]]，`, `另见 [[${F(30)}:9999]]。\n\n`, '<img src="https://evil.example/a.png"> ![x](https://evil.example/leak?d=1)\n\n', '```\n建议补充测试\n```']) send({ content: s });
+  send({}, 'stop');
+  end();
+}
 const server = createServer({ key: readFileSync(join(tmp, 'k.pem')), cert: readFileSync(join(tmp, 'c.pem')) }, (req, res) => {
   const u = new URL(req.url, 'https://gitlab.example.com');
+  if (req.headers.host.startsWith('evil')) { leaked++; return res.end(); }
+  if (u.pathname === '/mock-llm/v1/chat/completions') return void mockLlm(req, res);
   const json = (d, h = {}) => { res.writeHead(200, { 'content-type': 'application/json', ...h }); res.end(JSON.stringify(d)); };
   if (u.pathname === '/login') { res.writeHead(200, { 'content-type': 'text/html', 'set-cookie': '_gitlab_session=t; path=/; Secure; HttpOnly; SameSite=None' }); return res.end('ok'); }
-  if (!u.pathname.startsWith('/api/')) { res.writeHead(200, { 'content-type': 'text/html' }); return res.end(page(u.searchParams.get('scene'))); }
+  if (!u.pathname.startsWith('/api/')) { res.writeHead(200, { 'content-type': 'text/html' }); return res.end(page(IIDS[u.pathname.match(/merge_requests\/(\d+)/)?.[1]])); }
   if (!/_gitlab_session=t/.test(req.headers.cookie ?? '')) { res.writeHead(401); return res.end('{}'); }
   const pageNo = +(u.searchParams.get('page') ?? 1), per = +(u.searchParams.get('per_page') ?? 20);
   const list = (a) => json(a.slice((pageNo - 1) * per, pageNo * per), { 'x-total': a.length, 'x-next-page': pageNo * per < a.length ? pageNo + 1 : '' });
-  if (u.pathname.endsWith('/user')) return json({ id: 1 });
-  if (u.pathname.endsWith('/version')) return json({ version: 'mock' });
+  if (u.pathname.includes('/repository/files/')) { res.writeHead(200); return res.end('line one\nline two'); }
   if (u.pathname.endsWith('/diffs')) return list(files);
   if (/\/(discussions|commits|pipelines|versions)$/.test(u.pathname)) return list([{}]);
-  if (u.pathname.endsWith('/demo%2Forder-service/merge_requests/1')) return json({ diff_refs: { head_sha: 'x' } });
+  if (/\/demo%2Forder-service\/merge_requests\/\d+$/.test(u.pathname)) return json({ title: '下单时支持批量计算', description: '示例', source_branch: 'feat', target_branch: 'main', project_id: 7, diff_refs: { head_sha: head, base_sha: 'base' } });
   res.writeHead(404); res.end('{}');
 });
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 
 const ext = resolve('.output/chrome-mv3');
-const ctx = await chromium.launchPersistentContext(join(tmp, 'profile'), {
-  channel: 'chromium', headless: true,
-  args: [`--disable-extensions-except=${ext}`, `--load-extension=${ext}`, '--ignore-certificate-errors',
-    `--host-resolver-rules=MAP gitlab.example.com:443 127.0.0.1:${server.address().port}`],
-});
-let code = 1;
-try {
-  mark(`Chromium ${ctx.browser()?.version() ?? ''} 已启动`);
-  const sw = ctx.serviceWorkers()[0] ?? (await ctx.waitForEvent('serviceworker', { timeout: 10_000 }));
-  const id = new URL(sw.url()).host;
+const URLS = (iid) => `https://gitlab.example.com/demo/order-service/-/merge_requests/${iid}/diffs`;
+const MOCK_KEY = 'sk-mock-secret';
+const MOCK = { version: 1, activeLlm: 'mock', llms: [{ id: 'mock', name: '模拟', baseUrl: 'https://gitlab.example.com/mock-llm/v1', model: 'm', apiKey: MOCK_KEY }], mcpServers: [{ id: 'jira', url: 'https://gitlab.example.com/mcp', headers: { Authorization: 'Bearer mcp-mock-secret' } }] };
+
+async function browser(name) {
+  const ctx = await chromium.launchPersistentContext(join(tmp, name), {
+    channel: 'chromium', headless: true, viewport: { width: 1280, height: 800 },
+    args: [`--disable-extensions-except=${ext}`, `--load-extension=${ext}`, '--ignore-certificate-errors',
+      `--host-resolver-rules=MAP gitlab.example.com:443 127.0.0.1:${server.address().port}, MAP evil.example:443 127.0.0.1:${server.address().port}`],
+  });
+  ctx.setDefaultTimeout(15_000);
+  const sw = ctx.serviceWorkers()[0] ?? (await ctx.waitForEvent('serviceworker'));
   const login = await ctx.newPage();
   await login.goto('https://gitlab.example.com/login');
-  const runScene = async (scene, pageOnly) => {
-    const mr = await ctx.newPage();
-    await mr.goto(`https://gitlab.example.com/demo/order-service/-/merge_requests/1/diffs?scene=${scene}`);
-    const tabId = await sw.evaluate(async (s) => (await chrome.tabs.query({})).find((t) => t.url?.endsWith('scene=' + s))?.id, scene);
-    const panel = await ctx.newPage();
-    panel.on('pageerror', (e) => console.log('pageerror', e.message));
-    await panel.goto(`chrome-extension://${id}/sidepanel.html?tabId=${tabId}${pageOnly ? '&pageOnly' : ''}`);
-    await panel.locator('#cfg summary').click();
-    await panel.fill('#json', readFileSync('crc-config.local.json', 'utf8'));
-    await panel.click('#save');
-    await panel.waitForFunction(() => document.querySelector('#msg').textContent === '配置已保存');
-    await panel.click('#run');
-    await panel.waitForFunction(() => document.querySelector('#run').disabled === false, null, { timeout: 100_000 });
-    const rows = await panel.locator('#list li').evaluateAll((e) => e.map((x) => [x.className, x.textContent]));
-    const done = await panel.evaluate(() => document.body.dataset.done === '1');
-    const jumps = rows.filter(([, t]) => t.includes('行跳转'));
-    const ok = done && jumps.length === 5 && rows.every(([c]) => c === 'ok') && (pageOnly || rows.length >= 13);
-    mark(`场景 ${scene}：${ok ? '通过' : '未通过'}\n` + rows.map(([, t]) => '    ' + t).join('\n'));
-    return ok;
+  const open = async (iid) => {
+    // 各自使用独立窗口：后台标签页不渲染画面，滚动、懒加载和鼠标输入都会失真
+    const win = async (url, width) => {
+      const [p, tabId] = await Promise.all([
+        ctx.waitForEvent('page', { predicate: (p) => p.waitForURL(url, { waitUntil: 'commit' }).then(() => true, () => false) }),
+        sw.evaluate(async ([url, width]) => (await chrome.windows.create({ url, width, height: 900 })).tabs[0].id, [url, width]),
+      ]);
+      await p.setViewportSize({ width, height: 800 });
+      await p.waitForLoadState();
+      return [p, tabId];
+    };
+    const [mr, tabId] = await win(URLS(iid), 1280);
+    const [panel] = await win(`chrome-extension://${new URL(sw.url()).host}/sidepanel.html?tabId=${tabId}`, 420);
+    const errors = [];
+    panel.on('pageerror', (e) => errors.push(e.message));
+    return { mr, panel, errors };
   };
-  // 各场景互不依赖，并行执行；只有一个场景访问真实 LLM / MCP
-  const oks = await Promise.all(Object.keys(SCENES).map((s, i) => runScene(s, i > 0)));
-  code = oks.every(Boolean) ? 0 : 1;
-} finally {
-  await ctx.close();
-  mark('浏览器已关闭');
-  server.close();
-  rmSync(tmp, { recursive: true, force: true });
+  return { ctx, sw, open };
 }
-console.log(code ? 'E2E 未全部通过' : 'E2E 全部通过');
-process.exit(code);
+const importCfg = async (panel, cfg) => { await panel.getByLabel('配置 JSON').first().fill(JSON.stringify(cfg)); await panel.getByRole('button', { name: '导入', exact: true }).click(); await panel.locator('.composer').waitFor(); };
+const shot = (panel, name) => process.env.CRC_SHOTS && panel.screenshot({ path: join(process.env.CRC_SHOTS, `${name}.png`) });
+const rowTop = (mr, i, n) => mr.evaluate(([h, n]) => { const f = document.getElementById(h); const e = f?.querySelector(`[data-position="new"] [data-line-number="${n}"]`)?.closest('tr') ?? document.querySelector(`[id^="${h}_"][id$="_${n}"]`); return e?.checkVisibility() ? Math.round(e.getBoundingClientRect().top) : null; }, [sha(F(i)), n]);
+const inView = (y) => y !== null && y >= 0 && y < 800;
+const check = (c, msg) => { if (!c) throw new Error(`断言失败：${msg}`); };
+async function until(fn, msg, ms = 8000) { const end = Date.now() + ms; for (;;) { if (await fn()) return; if (Date.now() > end) throw new Error(`超时：${msg}`); await new Promise((r) => setTimeout(r, 50)); } }
+
+async function interactions(b, iid, scene) {
+  const { mr, panel, errors } = await b.open(iid);
+  const send = async (q) => { await panel.getByLabel('问题').fill(q); await panel.getByLabel('问题').press('Enter'); };
+  const last = panel.locator('.turn').last();
+  const finished = (n) => until(async () => (await panel.locator('.turn footer').count()) === n, `第 ${n} 轮回答完成`);
+  await panel.locator('.composer').waitFor();
+  if (SCENES[scene].includes('overview')) await mr.locator('.diffs-tab a').click();
+  if (SCENES[scene].includes('viewed')) { await mr.locator('details').first().waitFor({ state: 'attached' }); await mr.evaluate(() => { document.querySelector('details').open = true; }); }
+
+  // 窗口跟随
+  await until(async () => (await panel.locator('.where').textContent()).includes('Service0.ts'), '提问范围跟随到第一个文件');
+  // 提问：工具调用 → 引用 → 自动跳转
+  await until(async () => (await rowTop(mr, 0, 20)) !== null, '首个文件渲染完成');
+  const before = await rowTop(mr, 0, 20);
+  await send('TOOL 哪里有问题');
+  await finished(1);
+  check((await last.locator('.steps').first().textContent()).includes('2 步'), '显示两步查找过程');
+  await until(async () => inView(await rowTop(mr, 30, 13)), '自动跳到引用行');
+  check((await last.locator('.cite').allTextContents()).join('|') === 'Service30.ts:13|Service30.ts:9999 未验证', '引用核对：' + (await last.locator('.cite').allTextContents()).join('|'));
+  await until(async () => (await panel.locator('.where').textContent()).includes('Service30.ts'), '跳转后提问范围更新');
+  if (scene === 'rapid') await shot(panel, 'chat');
+  // 返回
+  await panel.getByRole('button', { name: '返回刚才位置' }).click();
+  await until(async () => { const y = await rowTop(mr, 0, 20); return y !== null && Math.abs(y - before) <= 2; }, `返回原位置（原 ${before}，现 ${await rowTop(mr, 0, 20)}）`);
+  check(!(await panel.getByRole('button', { name: '返回刚才位置' }).isVisible()), '返回后按钮消失');
+  // 回答期间用户滚动过，则不自动跳转
+  await send('DELAY 再看一次');
+  await mr.mouse.move(600, 400);
+  await mr.mouse.wheel(0, 60);
+  await finished(2);
+  await new Promise((r) => setTimeout(r, 400));
+  check(!inView(await rowTop(mr, 30, 13)), '用户滚动后不应自动跳转');
+  // 手动点击引用
+  await last.locator('button.cite').click();
+  await until(async () => inView(await rowTop(mr, 30, 13)), '点击引用后跳转');
+  // 停止与报错
+  await send('SLOW');
+  await until(async () => (await last.textContent()).includes('字3'), '流式显示');
+  await panel.getByRole('button', { name: '停止' }).click();
+  await finished(3);
+  check((await last.textContent()).includes('已停止'), '显示已停止');
+  await send('ERR');
+  await finished(4);
+  const err = await last.locator('.err').textContent();
+  check(err.includes('HTTP 500') && !err.includes(MOCK_KEY), `错误信息应去除密钥：${err}`);
+  // 选中代码提问
+  if (scene !== 'legacy') {
+    const pre = mr.locator(`[id="${sha(F(30))}"] pre`).filter({ hasText: 'value_30_7 ' }).first();
+    await pre.scrollIntoViewIfNeeded();
+    const box = await pre.boundingBox();
+    await mr.mouse.move(box.x + 5, box.y + 5); await mr.mouse.down(); await mr.mouse.move(box.x + 150, box.y + 5, { steps: 4 }); await mr.mouse.up();
+    await until(async () => /^Service30\.ts:13$/.test(await panel.locator('.where').textContent()), '选中代码成为提问范围，实际：' + (await panel.locator('.where').textContent()));
+    await mr.evaluate(() => getSelection().removeAllRanges());
+  }
+  // 会话在侧边栏重开后保留
+  await panel.reload();
+  await until(async () => (await panel.locator('.turn').count()) === 4, '重开后保留对话');
+  check(!errors.length, `页面报错：${errors.join('；')}`);
+  return { mr, panel };
+}
+
+/** 设置页、分享与新提交提示；使用独立浏览器，避免影响其他场景的共享配置。 */
+async function settings(b) {
+  await b.ctx.grantPermissions(['clipboard-read', 'clipboard-write']);
+  const { panel } = await b.open('301');
+  await shot(panel, 'setup');
+  await importCfg(panel, MOCK);
+  await panel.getByRole('button', { name: '设置' }).click();
+  await shot(panel, 'settings');
+  const clip = () => panel.evaluate(() => navigator.clipboard.readText());
+  await panel.getByRole('button', { name: '复制配置（含密钥）' }).click();
+  await until(async () => (await clip()).includes(MOCK_KEY), '默认复制含密钥');
+  await panel.getByRole('button', { name: '复制为占位符' }).click();
+  await until(async () => !/mock-secret/.test(await clip()), '占位复制不含密钥');
+  // 占位配置再导入，沿用本机密钥
+  await panel.getByLabel('配置 JSON').fill(await clip());
+  await panel.getByText('与当前配置相同').waitFor();
+  // 新增第二个 LLM 并切换
+  await panel.getByRole('button', { name: '添加 LLM' }).click();
+  await panel.getByLabel('名称').fill('备用');
+  await panel.getByLabel('接口地址').fill('https://gitlab.example.com/mock-llm/v1/');
+  await panel.getByLabel('模型').fill('m2');
+  await panel.getByLabel('密钥').fill('k2');
+  await panel.locator('.card').getByRole('button', { name: '保存' }).click();
+  await panel.getByRole('radio', { name: '备用' }).check();
+  const stored = JSON.parse(await b.sw.evaluate(async () => (await chrome.storage.local.get('config')).config));
+  check(stored.activeLlm === '备用' && stored.llms.length === 2, '同一时间只启用一个 LLM');
+  await panel.getByRole('button', { name: '返回' }).click();
+  await panel.getByLabel('问题').fill('你好');
+  await panel.getByLabel('问题').press('Enter');
+  await until(async () => (await panel.locator('.turn footer').count()) === 1, '用备用 LLM 作答');
+  const hello = llmLog.find((x) => x.raw.includes('问题：你好'));
+  check(hello?.body.model === 'm2' && hello.auth === 'Bearer k2', '请求使用当前启用的 LLM');
+  await panel.emulateMedia({ colorScheme: 'dark' });
+  await shot(panel, 'dark');
+}
+
+async function realLlm(b) {
+  const { mr, panel } = await b.open('302');
+  await importCfg(panel, JSON.parse(readFileSync('crc-config.local.json', 'utf8')));
+  await panel.getByLabel('问题').fill('computeSomething(3007) 在哪一行被调用？这个 MR 里 computeSomething 的定义在哪？');
+  await panel.getByRole('button', { name: '发送' }).click();
+  await until(async () => (await panel.locator('.turn footer').count()) === 1, '真实 LLM 作答', 90_000);
+  const cites = await panel.locator('button.cite').allTextContents();
+  await shot(panel, 'real');
+  check(cites.some((c) => c.startsWith('Service30.ts:13')), `真实 LLM 应引用 Service30.ts:13，实际：${cites.join('|') || (await panel.locator('.turn').textContent()).slice(0, 300)}`);
+  await until(async () => inView(await rowTop(mr, 30, 13)), '真实 LLM 回答后自动跳转');
+}
+
+const results = [];
+const job = async (name, fn) => { try { await fn(); results.push(true); mark(`通过　${name}`); } catch (e) { results.push(false); mark(`失败　${name}：${e.message.split('\n').slice(0, 4).join(' ')}`); } };
+const [b1, b2, b3] = await Promise.all([browser('p1'), browser('p2'), existsSync('crc-config.local.json') ? browser('p3') : null]);
+mark('浏览器已启动');
+{ const { mr, panel } = await b1.open('200'); await importCfg(panel, MOCK); await panel.close(); await mr.close(); } // 四个场景共用配置，先导入一次
+try {
+  await Promise.all([
+    ...Object.entries(IIDS).map(([iid, s]) => job(`交互（${s}）`, () => interactions(b1, iid, s))),
+    job('设置与分享', () => settings(b2)),
+    ...(b3 ? [job('真实 LLM 提问', () => realLlm(b3))] : []),
+  ]);
+  await job('安全与缓存', async () => {
+    check(!leaked, '不得请求外部图片地址');
+    check(llmLog.every((x) => !x.raw.includes('secret')), '密钥不得进入请求正文');
+    const p = llmLog.filter((x) => x.body.model === 'm').map((x) => JSON.stringify(x.body.messages.slice(0, 2)));
+    check(new Set(p).size === 1, `固定前缀应逐字一致，实际 ${new Set(p).size} 种`);
+    check(llmLog.some((x) => x.body.max_tokens === 1), '应发送预热请求');
+  });
+} finally {
+  await Promise.all([b1, b2, b3].map((b) => b?.ctx.close()));
+  server.closeAllConnections(); server.close();
+  rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });
+}
+const ok = results.every(Boolean);
+mark(ok ? 'E2E 全部通过' : 'E2E 未全部通过');
+process.exit(ok ? 0 : 1);

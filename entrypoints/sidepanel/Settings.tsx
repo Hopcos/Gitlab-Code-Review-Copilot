@@ -1,0 +1,149 @@
+import { useState, type ReactNode } from 'react';
+import { describeImport, importConfig, isPlaceholder, LLM_DEFAULTS, missingSecrets, parseConfig, redact, type Config, type LlmConfig } from '../../lib/config';
+import { streamChat } from '../../lib/llm';
+import { listTools } from '../../lib/mcp';
+import { store } from './store';
+
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+function Field({ label, children }: { label: string; children: ReactNode }) {
+  return <label className="field"><span>{label}</span>{children}</label>;
+}
+
+function LlmForm({ init, onDone }: { init?: LlmConfig; onDone: () => void }) {
+  const [v, set] = useState<LlmConfig>(init ?? { id: '', name: '', type: 'openai-compatible', baseUrl: '', model: '', apiKey: '', ...LLM_DEFAULTS });
+  const [msg, setMsg] = useState('');
+  const text = (k: 'name' | 'baseUrl' | 'model') => <input value={v[k]} onChange={(e) => set({ ...v, [k]: e.target.value })} />;
+  const num = (k: 'contextWindow' | 'maxOutputTokens' | 'fullDiffTokens') => <input type="number" value={v[k]} onChange={(e) => set({ ...v, [k]: Number(e.target.value) })} />;
+  const save = async () => {
+    try {
+      const cfg = store.config;
+      let id = v.id;
+      if (!id) { // 由名称生成 id，并避免重复
+        const base = (v.name || v.model).trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-') || 'llm';
+        id = base;
+        for (let i = 2; cfg.llms.some((l) => l.id === id); i++) id = `${base}-${i}`;
+      }
+      const item = { ...v, id };
+      await store.saveConfig({ ...cfg, activeLlm: cfg.activeLlm || id, llms: init ? cfg.llms.map((l) => (l.id === init.id ? item : l)) : [...cfg.llms, item] });
+      onDone();
+    } catch (e) { setMsg(errText(e)); }
+  };
+  return (
+    <div className="card">
+      <Field label="名称">{text('name')}</Field>
+      <Field label="接口地址（OpenAI 兼容，通常以 /v1 结尾）">{text('baseUrl')}</Field>
+      <Field label="模型">{text('model')}</Field>
+      <Field label="密钥"><input type="password" autoComplete="off" value={isPlaceholder(v.apiKey) ? '' : v.apiKey} onChange={(e) => set({ ...v, apiKey: e.target.value })} /></Field>
+      <Field label="总上下文（tokens，输入与输出合计）">{num('contextWindow')}</Field>
+      <Field label="最大输出（tokens）">{num('maxOutputTokens')}</Field>
+      <Field label="附上全部 diff 的上限（tokens，0 为始终按需读取）">{num('fullDiffTokens')}</Field>
+      {!init && <p className="dim">长度默认值按 1M 上下文的模型设置，其他模型请核对，填得过大会导致请求报错。</p>}
+      {msg && <p className="err" role="alert">{msg}</p>}
+      <button className="primary" onClick={() => void save()}>保存</button> <button onClick={onDone}>取消</button>
+    </div>
+  );
+}
+
+function Share() {
+  const copy = async (c: Config, msg: string) => { await navigator.clipboard.writeText(JSON.stringify(c, null, 2)); store.say(msg); };
+  return (
+    <section>
+      <h2>分享配置</h2>
+      <button className="primary" onClick={() => void copy(store.config, '已复制，内容包含密钥')}>复制配置（含密钥）</button>{' '}
+      <button onClick={() => void copy(redact(store.config), '已复制，密钥已替换为占位符')}>复制为占位符</button>
+    </section>
+  );
+}
+
+function Import({ first }: { first: boolean }) {
+  const [text, setText] = useState('');
+  const [msg, setMsg] = useState('');
+  let parsed: Config | null = null, err = '';
+  if (text.trim()) try { parsed = parseConfig(text); } catch (e) { err = errText(e); }
+  const changes = parsed ? describeImport(store.config, parsed) : [];
+  const apply = async (mode: 'merge' | 'replace') => {
+    try { await store.saveConfig(importConfig(store.config, parsed!, mode)); setText(''); setMsg(''); store.say('配置已导入'); } catch (e) { setMsg(errText(e)); }
+  };
+  return (
+    <section>
+      <h2>导入配置</h2>
+      <textarea className="json" spellCheck={false} value={text} onChange={(e) => setText(e.target.value)} placeholder="粘贴同事分享的配置 JSON" aria-label="配置 JSON" />
+      {(err || msg) && <p className="err" role="alert">{err || msg}</p>}
+      {parsed && <ul className="changes">{changes.length ? changes.map((c) => <li key={c}>{c}</li>) : <li>与当前配置相同</li>}</ul>}
+      {parsed && (first
+        ? <button className="primary" onClick={() => void apply('replace')}>导入</button>
+        : <><button className="primary" onClick={() => void apply('merge')}>合并到现有配置</button> <button onClick={() => void apply('replace')}>覆盖现有配置</button></>)}
+    </section>
+  );
+}
+
+function JsonEditor() {
+  const [text, setText] = useState<string | null>(null);
+  const [msg, setMsg] = useState('');
+  if (text === null) return <section><h2>JSON</h2><p className="dim">MCP、SKILL 和提示词目前在 JSON 中编辑。内容会显示密钥。</p><button onClick={() => { setText(JSON.stringify(store.config, null, 2)); setMsg(''); }}>编辑 JSON</button></section>;
+  return (
+    <section>
+      <h2>JSON</h2>
+      <textarea className="json tall" spellCheck={false} value={text} onChange={(e) => setText(e.target.value)} aria-label="编辑配置 JSON" />
+      {msg && <p className="err" role="alert">{msg}</p>}
+      <button className="primary" onClick={async () => { try { await store.saveConfig(parseConfig(text)); setText(null); store.say('配置已保存'); } catch (e) { setMsg(errText(e)); } }}>保存</button>{' '}
+      <button onClick={() => setText(null)}>取消</button>
+    </section>
+  );
+}
+
+export function Settings({ first }: { first: boolean }) {
+  const [edit, setEdit] = useState<string | null>(null);
+  const [tests, setTests] = useState<Record<string, string>>({});
+  const c = store.config, missing = missingSecrets(c);
+  const test = async (key: string, fn: () => Promise<string>) => {
+    setTests((t) => ({ ...t, [key]: '正在测试' }));
+    let r: string;
+    try { r = await fn(); } catch (e) { r = errText(e); }
+    setTests((t) => ({ ...t, [key]: r }));
+  };
+  return (
+    <div className="settings">
+      {first && <p>先配置一个 LLM。可以粘贴同事分享的配置，也可以手动添加。</p>}
+      {first && <Import first />}
+      {missing.length > 0 && <p className="note">缺少密钥：{missing.join('、')}</p>}
+      <section>
+        <h2>LLM（同一时间启用一个）</h2>
+        {c.llms.map((l) => edit === l.id ? <LlmForm key={l.id} init={l} onDone={() => setEdit(null)} /> : (
+          <div className="item" key={l.id}>
+            <label><input type="radio" name="llm" checked={l.id === c.activeLlm} onChange={() => void store.patch({ activeLlm: l.id })} /> {l.name}</label>
+            <span className="dim ellipsis" title={l.baseUrl}>{l.model}</span>
+            <button className="ghost" onClick={() => void test(l.id, async () => { const t = performance.now(); await streamChat(l, { messages: [{ role: 'user', content: '只回复 OK' }], maxTokens: 200, signal: AbortSignal.timeout(30_000) }); return `连接正常，${Math.round(performance.now() - t)} ms`; })}>测试</button>
+            <button className="ghost" onClick={() => setEdit(l.id)}>编辑</button>
+            <button className="ghost" onClick={() => { if (confirm(`删除 LLM「${l.name}」？`)) { const llms = c.llms.filter((x) => x !== l); void store.patch({ llms, activeLlm: l.id === c.activeLlm ? llms[0]?.id ?? '' : c.activeLlm }); } }}>删除</button>
+            {tests[l.id] && <small>{tests[l.id]}</small>}
+          </div>
+        ))}
+        {edit === '' ? <LlmForm onDone={() => setEdit(null)} /> : <button onClick={() => setEdit('')}>添加 LLM</button>}
+      </section>
+      {c.mcpServers.length > 0 && (
+        <section>
+          <h2>MCP</h2>
+          <p className="dim">当前版本仅支持配置和测试连接，对话中暂不调用。</p>
+          {c.mcpServers.map((m) => (
+            <div className="item" key={m.id}><span>{m.id}</span><span className="dim ellipsis" title={m.url}>{m.url}</span>
+              <button className="ghost" onClick={() => void test('mcp:' + m.id, async () => `连接正常，${(await listTools(m, AbortSignal.timeout(30_000))).length} 个工具`)}>测试</button>
+              {tests['mcp:' + m.id] && <small>{tests['mcp:' + m.id]}</small>}
+            </div>
+          ))}
+        </section>
+      )}
+      {!first && <>
+        <section>
+          <h2>行为</h2>
+          <label className="check"><input type="checkbox" checked={c.ui.autoJump} onChange={(e) => void store.patch({ ui: { ...c.ui, autoJump: e.target.checked } })} /> 提问后自动跳到最相关的代码</label>
+          <label className="check"><input type="checkbox" checked={c.ui.prewarm} onChange={(e) => void store.patch({ ui: { ...c.ui, prewarm: e.target.checked } })} /> 打开 MR 后预热，缩短首次提问的等待</label>
+        </section>
+        <Share />
+        <Import first={false} />
+        <JsonEditor />
+      </>}
+    </div>
+  );
+}

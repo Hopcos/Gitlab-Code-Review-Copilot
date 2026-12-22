@@ -1,21 +1,145 @@
 export interface LlmConfig {
-  id: string; baseUrl: string; model: string; apiKey: string;
-  contextWindow?: number; maxOutputTokens?: number; fullDiffTokens?: number;
+  id: string; name: string; type: 'openai-compatible'; baseUrl: string; model: string; apiKey: string;
+  contextWindow: number; maxOutputTokens: number; fullDiffTokens: number;
 }
-export interface McpConfig { id: string; enabled?: boolean; url: string; headers?: Record<string, string> }
+export interface McpConfig { id: string; enabled?: boolean; url: string; headers?: Record<string, string>; enabledTools?: string[]; autoApprove?: string[] }
 export interface Config {
   version: 1;
   gitlab: { baseUrl: string };
   activeLlm: string;
   llms: LlmConfig[];
   mcpServers: McpConfig[];
+  prompts: { system: string; language: string };
+  skills: { id: string; [k: string]: unknown }[];
+  ui: { autoJump: boolean; prewarm: boolean };
 }
 
-export function parseConfig(text: string): Config {
-  const c = JSON.parse(text) as Config;
-  if (c.version !== 1) throw new Error('version 必须为 1');
-  if (!c.gitlab?.baseUrl) throw new Error('缺少 gitlab.baseUrl');
-  if (!Array.isArray(c.llms) || !c.llms.some((l) => l.id === c.activeLlm)) throw new Error('activeLlm 未指向已配置的 LLM');
-  c.mcpServers ??= [];
-  return c;
+export const LLM_DEFAULTS = { contextWindow: 1_048_576, maxOutputTokens: 393_216, fullDiffTokens: 200_000 };
+export const DEFAULT_CONFIG: Config = {
+  version: 1, gitlab: { baseUrl: 'https://gitlab.example.com' }, activeLlm: '', llms: [], mcpServers: [],
+  prompts: { system: '', language: 'zh-CN' }, skills: [], ui: { autoJump: true, prewarm: true },
+};
+
+const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
+function httpUrl(v: unknown, where: string): string {
+  let u: URL;
+  try { u = new URL(String(v)); } catch { throw new Error(`${where} 不是有效地址`); }
+  if (!/^https?:$/.test(u.protocol)) throw new Error(`${where} 必须以 http:// 或 https:// 开头`);
+  if (u.username || u.password) throw new Error(`${where} 不能包含用户名或密码`);
+  return String(v).trim().replace(/\/+$/, '');
 }
+function uniqueIds(list: { id: string }[], where: string) {
+  const ids = list.map((x) => x.id);
+  if (ids.some((x) => typeof x !== 'string' || !x)) throw new Error(`${where} 中有条目缺少 id`);
+  const dup = ids.find((x, i) => ids.indexOf(x) !== i);
+  if (dup) throw new Error(`${where} 中 id 重复：${dup}`);
+}
+function positiveInt(v: unknown, dflt: number, where: string, min = 1): number {
+  if (v === undefined) return dflt;
+  if (!Number.isInteger(v) || (v as number) < min) throw new Error(`${where} 必须是不小于 ${min} 的整数`);
+  return v as number;
+}
+
+/** 校验并补全默认值。错误信息不包含配置内容，避免带出密钥。 */
+export function normalizeConfig(raw: unknown): Config {
+  if (!isObj(raw)) throw new Error('配置必须是 JSON 对象');
+  if (raw.version !== 1) throw new Error('version 必须为 1');
+  for (const k of ['llms', 'mcpServers', 'skills']) if (raw[k] !== undefined && !Array.isArray(raw[k])) throw new Error(`${k} 必须是数组`);
+  const llms: LlmConfig[] = (raw.llms ?? []).map((l: any, i: number) => {
+    const at = `llms[${i}]`;
+    if (!isObj(l)) throw new Error(`${at} 必须是对象`);
+    if (!l.model) throw new Error(`${at} 缺少 model`);
+    const c = {
+      ...l, id: l.id, name: l.name || l.id, type: 'openai-compatible' as const, baseUrl: httpUrl(l.baseUrl, `${at}.baseUrl`),
+      model: String(l.model), apiKey: String(l.apiKey ?? ''),
+      contextWindow: positiveInt(l.contextWindow, LLM_DEFAULTS.contextWindow, `${at}.contextWindow`),
+      maxOutputTokens: positiveInt(l.maxOutputTokens, LLM_DEFAULTS.maxOutputTokens, `${at}.maxOutputTokens`),
+      fullDiffTokens: positiveInt(l.fullDiffTokens, LLM_DEFAULTS.fullDiffTokens, `${at}.fullDiffTokens`, 0),
+    };
+    if (c.maxOutputTokens >= c.contextWindow) throw new Error(`${at}.maxOutputTokens 必须小于 contextWindow`);
+    return c;
+  });
+  const mcpServers: McpConfig[] = (raw.mcpServers ?? []).map((m: any, i: number) => {
+    if (!isObj(m)) throw new Error(`mcpServers[${i}] 必须是对象`);
+    return { ...m, id: m.id, url: httpUrl(m.url, `mcpServers[${i}].url`) };
+  });
+  const skills = raw.skills ?? [];
+  if (skills.some((s: unknown) => !isObj(s))) throw new Error('skills 的条目必须是对象');
+  uniqueIds(llms, 'llms'); uniqueIds(mcpServers, 'mcpServers'); uniqueIds(skills, 'skills');
+  const activeLlm = raw.activeLlm || llms[0]?.id || '';
+  if (activeLlm && !llms.some((l) => l.id === activeLlm)) throw new Error('activeLlm 未指向已配置的 LLM');
+  return {
+    version: 1, gitlab: { baseUrl: httpUrl(raw.gitlab?.baseUrl ?? DEFAULT_CONFIG.gitlab.baseUrl, 'gitlab.baseUrl') },
+    activeLlm, llms, mcpServers, skills,
+    prompts: { ...DEFAULT_CONFIG.prompts, ...raw.prompts }, ui: { ...DEFAULT_CONFIG.ui, ...raw.ui },
+  };
+}
+export function parseConfig(text: string): Config {
+  let raw: unknown;
+  try { raw = JSON.parse(text); } catch { throw new Error('不是有效的 JSON'); }
+  return normalizeConfig(raw);
+}
+
+// ---- 密钥占位 ----
+export const isPlaceholder = (v: string) => /^(Bearer\s+)?<[^<>]+>$/.test(v.trim());
+const slot = (...p: string[]) => `<${p.join('_').replace(/[^\p{L}\p{N}]+/gu, '_').toUpperCase()}>`;
+
+export function redact(c: Config): Config {
+  return {
+    ...c,
+    llms: c.llms.map((l) => ({ ...l, apiKey: slot(l.id, 'KEY') })),
+    mcpServers: c.mcpServers.map((m) => ({ ...m, ...(m.headers && { headers: Object.fromEntries(Object.keys(m.headers).map((k) => [k, slot(m.id, k)])) }) })),
+  };
+}
+export function missingSecrets(c: Config): string[] {
+  return [
+    ...c.llms.filter((l) => isPlaceholder(l.apiKey)).map((l) => `LLM ${l.id}`),
+    ...c.mcpServers.filter((m) => Object.values(m.headers ?? {}).some(isPlaceholder)).map((m) => `MCP ${m.id}`),
+  ];
+}
+
+// ---- 导入 ----
+/** 占位符沿用本机密钥，但仅当服务地址同源，防止密钥被导向新地址。 */
+function keepSecrets(next: Config, cur: Config): Config {
+  const same = (a: string, b: string) => new URL(a).origin === new URL(b).origin;
+  return {
+    ...next,
+    llms: next.llms.map((l) => {
+      const old = cur.llms.find((x) => x.id === l.id);
+      return old && isPlaceholder(l.apiKey) && same(old.baseUrl, l.baseUrl) ? { ...l, apiKey: old.apiKey } : l;
+    }),
+    mcpServers: next.mcpServers.map((m) => {
+      const old = cur.mcpServers.find((x) => x.id === m.id);
+      if (!m.headers || !old?.headers || !same(old.url, m.url)) return m;
+      return { ...m, headers: Object.fromEntries(Object.entries(m.headers).map(([k, v]) => [k, isPlaceholder(v) ? old.headers![k] ?? v : v])) };
+    }),
+  };
+}
+const mergeById = <T extends { id: string }>(a: T[], b: T[]) => [...a.map((x) => b.find((y) => y.id === x.id) ?? x), ...b.filter((y) => !a.some((x) => x.id === y.id))];
+
+/** merge：同 id 以导入为准，其余保留；本机的启用项和界面偏好不变。 */
+export function importConfig(cur: Config, incoming: Config, mode: 'merge' | 'replace'): Config {
+  const inc = keepSecrets(incoming, cur);
+  if (mode === 'replace') return inc;
+  return normalizeConfig({
+    ...inc,
+    activeLlm: cur.activeLlm || inc.activeLlm,
+    llms: mergeById(cur.llms, inc.llms), mcpServers: mergeById(cur.mcpServers, inc.mcpServers), skills: mergeById(cur.skills, inc.skills),
+    prompts: inc.prompts.system ? inc.prompts : cur.prompts, ui: cur.llms.length ? cur.ui : inc.ui,
+  });
+}
+export function describeImport(cur: Config, incoming: Config): string[] {
+  const inc = keepSecrets(incoming, cur);
+  const cmp = (kind: string, a: { id: string }[], b: { id: string }[], addr: (x: any) => string) => b.flatMap((y) => {
+    const x = a.find((z) => z.id === y.id);
+    if (!x) return [`新增 ${kind}：${y.id}${addr(y)}`];
+    return JSON.stringify(x) === JSON.stringify(y) ? [] : [`变更 ${kind}：${y.id}${addr(y)}`];
+  });
+  return [
+    ...cmp('LLM', cur.llms, inc.llms, (x) => `（${x.baseUrl}）`), ...cmp('MCP', cur.mcpServers, inc.mcpServers, (x) => `（${x.url}）`),
+    ...cmp('SKILL', cur.skills, inc.skills, () => ''),
+    ...(inc.prompts.system && inc.prompts.system !== cur.prompts.system ? ['变更 自定义提示词'] : []),
+    ...missingSecrets(inc).map((s) => `需要补填密钥：${s}`),
+  ];
+}
+export const serviceOrigins = (c: Config) => [...new Set([...c.llms.map((l) => l.baseUrl), ...c.mcpServers.filter((m) => m.enabled !== false).map((m) => m.url)].map((u) => { const x = new URL(u); return `${x.protocol}//${x.hostname}/*`; }))];
