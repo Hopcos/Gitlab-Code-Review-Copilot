@@ -1,0 +1,28 @@
+# 依赖与构建产物
+node_modules/
+.output/
+.wxt/
+dist/
+*.zip
+*.crx
+*.pem
+
+# 含密钥的本地配置，禁止提交
+.env
+.env.*
+!.env.example
+*.local.json
+*.secret.json
+crc-config*.json
+
+# 测试产物
+coverage/
+playwright-report/
+test-results/
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log
