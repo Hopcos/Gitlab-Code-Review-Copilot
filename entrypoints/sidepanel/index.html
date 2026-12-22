@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>Code Review Copilot</title>
+    <style>
+      body { font: 13px/1.5 system-ui, sans-serif; margin: 12px; color: #1f1e24; }
+      h1 { font-size: 15px; margin: 0 0 8px; }
+      textarea { width: 100%; box-sizing: border-box; height: 90px; font: 11px monospace; }
+      button { padding: 6px 12px; margin: 6px 6px 6px 0; cursor: pointer; }
+      li { margin: 6px 0; list-style: none; border-left: 3px solid #bbb; padding-left: 8px; overflow-wrap: anywhere; }
+      li.ok { border-color: #108548; } li.fail { border-color: #dd2b0e; } li.warn { border-color: #c17d10; }
+      ul { padding: 0; } small { color: #626168; }
+      #msg { min-height: 1.5em; }
+    </style>
+  </head>
+  <body>
+    <h1>阶段 0 技术验证</h1>
+    <details id="cfg"><summary>配置 JSON</summary>
+      <textarea id="json" spellcheck="false" placeholder="粘贴配置 JSON"></textarea>
+      <button id="save">保存</button>
+    </details>
+    <button id="run">运行全部验证</button><button id="copy" disabled>复制报告</button>
+    <div id="msg" role="status"></div>
+    <ul id="list"></ul>
+    <small>报告不含 KEY、代码、文件名和用户名。</small>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
