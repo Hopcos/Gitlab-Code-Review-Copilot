@@ -116,8 +116,17 @@ function readSelection(): Loc['selection'] {
   const main = nos.some((x) => x.side === 'new') ? nos.filter((x) => x.side === 'new') : nos;
   return { hash: file.id, from: Math.min(...main.map((x) => x.no)), to: Math.max(...main.map((x) => x.no)), text };
 }
-export function locate(): Loc | null {
+/** 刚勾选看完的文件：折叠后只剩标题，按可见高度会误判为上一个文件，用户滚动前仍以它为准。 */
+let pinned: { file: HTMLElement; at: number } | null = null;
+function locatedFile(): HTMLElement | null {
   const file = currentFile();
+  if (pinned && (lastUserScroll > pinned.at || !pinned.file.isConnected)) pinned = null;
+  if (!file || !pinned) return file;
+  const r = pinned.file.getBoundingClientRect(), seen = r.bottom > 0 && r.top < innerHeight;
+  return seen && file.compareDocumentPosition(pinned.file) & Node.DOCUMENT_POSITION_FOLLOWING ? pinned.file : file;
+}
+export function locate(): Loc | null {
+  const file = locatedFile();
   const selection = readSelection();
   if (!file) return null;
   const row = rowAtCenter(file);
@@ -127,6 +136,7 @@ export function locate(): Loc | null {
 
 // ---- 用户滚动感知与返回 ----
 let lastUserScroll = 0, jumpedAt = 0;
+let motion = 0; // 每次由插件发起的滚动递增；新的取代旧的，避免互相争抢
 let origin: { hash: string; row: HTMLElement; side: 'old' | 'new'; no: number; top: number } | null = null;
 export function watchUserScroll() {
   const mark = () => { lastUserScroll = Date.now(); };
@@ -151,6 +161,8 @@ export async function goBack(): Promise<boolean> {
   const o = origin;
   if (!o) return false;
   origin = null;
+  pinned = null;
+  const id = ++motion;
   const find = () => {
     const file = document.getElementById(o.hash);
     if (!file) return null;
@@ -163,7 +175,7 @@ export async function goBack(): Promise<boolean> {
     row = await waitFor(find, 10_000);
   }
   if (!row) return false;
-  for (let i = 0; i < 4; i++) { // 懒渲染会改变高度，多校正几次
+  for (let i = 0; i < 4 && id === motion; i++) { // 懒渲染会改变高度，多校正几次
     row.scrollIntoView({ block: 'nearest', behavior: 'instant' });
     scroller(row).scrollBy({ top: row.getBoundingClientRect().top - o.top, behavior: 'instant' });
     await new Promise((res) => setTimeout(res, 80));
@@ -194,6 +206,9 @@ export async function jump(t: JumpTarget, idleSince?: number): Promise<JumpResul
   const done = (r: Omit<JumpResult, 'steps' | 'ms'>): JumpResult => ({ ...r, steps, ms: Math.round(performance.now() - t0) });
 
   if (idleSince && lastUserScroll > idleSince) return done({ ok: false, skipped: true, canReturn: !!origin });
+  const id = ++motion, replaced = () => id !== motion;
+  const giveUp = () => done({ ok: false, skipped: true, canReturn: !!origin });
+  pinned = null;
   // 连续跳转时保留最初的位置；用户自己滚动过则以新位置为准
   if (!origin || !origin.row.isConnected || lastUserScroll > jumpedAt) rememberOrigin();
   if (!anyFile()) {
@@ -214,6 +229,7 @@ export async function jump(t: JumpTarget, idleSince?: number): Promise<JumpResul
         return findFile(t);
       }, 15_000);
       steps.push(clicked ? '点击文件树' : '等待加载');
+      if (replaced()) return giveUp();
       if (!file) return done({ ok: false, reason: clicked ? '点击文件树后文件仍未出现' : '文件未加载，且文件树中找不到该文件' });
     }
     file.scrollIntoView({ block: 'start', behavior: 'instant' });
@@ -224,6 +240,7 @@ export async function jump(t: JumpTarget, idleSince?: number): Promise<JumpResul
       if (did) steps.push(did);
       row = await waitFor(() => findRow(t), did ? 10_000 : 3000);
     }
+    if (replaced()) return giveUp();
     if (!row) {
       const f = findFile(t);
       const n = f?.querySelectorAll('[data-line-number], [data-linenumber]').length ?? 0;
@@ -233,6 +250,7 @@ export async function jump(t: JumpTarget, idleSince?: number): Promise<JumpResul
   // 懒渲染会改变高度，滚动后复查；连续两次在视野内才算稳定
   let inView = false;
   for (let i = 0; i < 8; i++) {
+    if (replaced()) return giveUp();
     row = findRow(t) ?? row;
     row.scrollIntoView({ block: 'center', behavior: 'instant' });
     await new Promise((r) => setTimeout(r, 120));
@@ -250,3 +268,43 @@ export async function jump(t: JumpTarget, idleSince?: number): Promise<JumpResul
 }
 
 export const isLegacyPage = () => !document.querySelector('[data-rapid-diffs], diff-file') && !!document.querySelector('.diff-file');
+
+// ---- GitLab 自带的 Viewed 勾选（仅新版页面） ----
+const VIEWED = '[data-viewed-checkbox]';
+export const viewedHashes = () => [...document.querySelectorAll<HTMLInputElement>(`diff-file ${VIEWED}`)].filter((c) => c.checked && !c.disabled).map((c) => c.closest('diff-file')!.id);
+let syncing = false;
+/** 让元素保持在视野中的同一高度，直到懒渲染稳定；用户滚动或发起跳转则放弃。 */
+async function hold(el: HTMLElement, top: number) {
+  const id = ++motion, t = Date.now();
+  for (let i = 0; i < 5; i++) {
+    if (id !== motion || lastUserScroll > t || !el.isConnected) return;
+    const d = el.getBoundingClientRect().top - top;
+    if (Math.abs(d) > 1) scroller(el).scrollBy({ top: d, behavior: 'instant' });
+    await new Promise((r) => setTimeout(r, 80));
+  }
+}
+export function setPageViewed(hashes: string[], on: boolean) {
+  // GitLab 折叠文件时会把它滚入视野。勾选的不是正在看的文件时，页面应停在原位
+  const file = locatedFile(), own = !!file && hashes.includes(file.id);
+  const anchor = file && (own ? file : rowAtCenter(file) ?? file), top = anchor?.getBoundingClientRect().top ?? 0;
+  syncing = true;
+  for (const h of hashes) {
+    const c = document.getElementById(h)?.querySelector<HTMLInputElement>(VIEWED);
+    if (c && !c.disabled && c.checked !== on) c.click(); // 由 GitLab 自己处理保存与折叠
+  }
+  syncing = false;
+  if (!file || !anchor) return;
+  if (own && on) pinned = { file, at: Date.now() };
+  void hold(anchor, own ? anchor.getBoundingClientRect().top : top);
+}
+export function onPageViewed(f: (hash: string, on: boolean) => void) {
+  document.addEventListener('change', (e) => {
+    const c = e.target;
+    if (c instanceof HTMLInputElement && c.matches(VIEWED)) { 
+      const file = c.closest<HTMLElement>('diff-file');
+      if (!file) return;
+      if (c.checked && !syncing) pinned = { file, at: Date.now() };
+      f(file.id, c.checked);
+    }
+  }, true);
+}

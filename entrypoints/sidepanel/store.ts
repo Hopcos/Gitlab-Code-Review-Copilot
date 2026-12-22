@@ -2,15 +2,16 @@ import { runAgent, fitHistory, totalTokens } from '../../lib/agent';
 import { extractCitations, type Citation } from '../../lib/citations';
 import { DEFAULT_CONFIG, isPlaceholder, normalizeConfig, parseConfig, serviceOrigins, type Config, type LlmConfig, type McpConfig, type SkillConfig } from '../../lib/config';
 import { attachText, buildMaterial, buildScope, issueKeys, type Material, type Scope } from '../../lib/context';
-import { ApiError, parseMrUrl, type ApiGet, type MrRef } from '../../lib/gitlab';
+import { ApiError, mrPath, parseMrUrl, type ApiGet, type MrRef } from '../../lib/gitlab';
 import { streamChat, type ChatMessage, type Usage } from '../../lib/llm';
 import { bindTools, McpClient, type McpServerState } from '../../lib/mcp';
-import { PORT, type PageEvent, type PageRequest } from '../../lib/messages';
+import { PORT, type PageEvent, type PageRequest, type PostResult } from '../../lib/messages';
 import { loadHeadSha, loadMr, type IndexedFile, type MrIndex } from '../../lib/mr';
 import { createFetcher } from '../../lib/net';
 import { lineUrl, type JumpResult, type JumpTarget, type Loc } from '../../lib/page';
-import { guidePrompt } from '../../lib/prompts';
+import { guidePrompt, ISSUES_PROMPT, REVIEW_FIRST_NOTE } from '../../lib/prompts';
 import { linksIn, readRef, refKey, refMessages, suggestPages, type RefItem, type RefState } from '../../lib/refs';
+import { emptyReview, escapeQuickActions, FINDING_TOOL, findingsText, isHidden, nextUnviewed, notePosition, recordFindings, setViewed, viewState, type Finding, type FindingStatus, type Review } from '../../lib/review';
 import { autoSkills, skillText } from '../../lib/skills';
 import { estimateTokens } from '../../lib/tokens';
 import { runTool, TOOLS } from '../../lib/tools';
@@ -22,16 +23,18 @@ export interface AskOptions { scope?: Scope; noJump?: boolean; title?: string; s
 export interface Turn {
   id: string; question: string; scopeLabel: string; scopeText: string; headSha: string;
   answer: string; reasoning: string; tools: ToolRun[]; status: 'running' | 'done' | 'stopped' | 'error';
-  error?: string; notice?: string; usage?: Usage; model: string; messages: ChatMessage[]; skills: string[]; files: string[]; noJump?: boolean; title?: string;
+  error?: string; notice?: string; usage?: Usage; model: string; messages: ChatMessage[]; skills: string[]; files: string[]; noJump?: boolean; title?: string; fromMr?: boolean;
 }
+export type Tab = 'chat' | 'findings' | 'progress';
 export interface Session {
   key: string; ref: MrRef; index?: MrIndex; loading: boolean; error?: string; newSha?: string;
   turns: Turn[]; abort?: AbortController; canReturn: boolean; warm?: string; material?: { key: string; m: Material }; approvals: Approval[];
   /** 未定义表示尚未从本机读取 */
   refs?: RefState[]; found: RefItem[]; dismissed: string[]; refsReady: Promise<unknown>;
+  review: Review;
 }
 
-const SESSION_PREFIX = 'session:', REFS_PREFIX = 'refs:';
+const SESSION_PREFIX = 'session:', REFS_PREFIX = 'refs:', REVIEW_PREFIX = 'review:';
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 class Store {
@@ -44,6 +47,8 @@ class Store {
   scopeMode: 'auto' | Scope = 'auto';
   pinned: Loc | null = null;
   mcp: McpServerState[] = [];
+  tab: Tab = 'chat';
+  private writer = crypto.randomUUID(); // 区分审阅记录是否由本窗口写入
   toast = '';
   focusTick = 0;
 
@@ -75,7 +80,12 @@ class Store {
     chrome.tabs.onUpdated.addListener((id, info) => { if (id === this.tabId && (info.url || info.status === 'complete')) void this.syncTab(info.status === 'complete'); });
     chrome.windows.onFocusChanged.addListener(() => void this.syncTab());
     chrome.storage.onChanged.addListener((c, area) => { // 其他窗口的侧边栏修改了配置
-      if (area !== 'local' || !c.config?.newValue) return;
+      if (area !== 'local') return;
+      for (const s of this.sessions.values()) { // 其他窗口更新了疑点或进度
+        const v = c[REVIEW_PREFIX + s.key]?.newValue as { by?: string; review?: Review } | undefined;
+        if (v?.review && v.by !== this.writer) { s.review = v.review; this.emit(); }
+      }
+      if (!c.config?.newValue) return;
       try { this.config = parseConfig(c.config.newValue as string); this.syncMcp(); this.emit(); } catch { /* 忽略 */ }
     });
     setInterval(() => void this.checkNewCommits(), 60_000);
@@ -90,10 +100,12 @@ class Store {
     const ref = tab?.url ? parseMrUrl(tab.url) : null;
     const ok = ref && ref.origin === new URL(this.config.gitlab.baseUrl).origin;
     const key = ok ? `${ref.origin}/${ref.project}!${ref.iid}` : null;
-    let restored: Turn[] = [];
+    let restored: Turn[] = [], review = emptyReview();
     if (key && !this.sessions.has(key)) {
       const k = SESSION_PREFIX + key;
       restored = ((await chrome.storage.session.get(k))[k] as { turns: Turn[] } | undefined)?.turns ?? [];
+      const rk = REVIEW_PREFIX + key;
+      review = { ...review, ...((await chrome.storage.local.get(rk))[rk] as { review?: Review } | undefined)?.review };
     }
     if (seq !== this.syncSeq) return; // 等待期间又切换了标签页
     const sameTab = tab?.id === this.tabId;
@@ -103,7 +115,7 @@ class Store {
       this.pinned = null; this.scopeMode = 'auto';
       let s = key ? this.sessions.get(key) : null;
       if (key && !s) {
-        s = { key, ref: ref!, loading: false, canReturn: false, turns: restored, approvals: [], found: [], dismissed: [], refsReady: Promise.resolve() };
+        s = { key, ref: ref!, loading: false, canReturn: false, turns: restored, approvals: [], found: [], dismissed: [], refsReady: Promise.resolve(), review };
         this.sessions.set(key, s);
       }
       this.current = s ?? null;
@@ -124,7 +136,8 @@ class Store {
       p.onMessage.addListener((e: PageEvent) => {
         if (p !== this.port) return;
         if (e.type === 'loc') this.loc = e.loc;
-        if (e.type === 'ask') { this.scopeMode = 'auto'; this.pinned = null; this.focusTick++; }
+        if (e.type === 'ask') { this.scopeMode = 'auto'; this.pinned = null; this.tab = 'chat'; this.focusTick++; }
+        if (e.type === 'viewed') return this.pageViewed(e.hashes, e.on, e.initial);
         this.emit();
       });
       p.onDisconnect.addListener(() => { void chrome.runtime.lastError; if (p === this.port) this.port = null; });
@@ -165,6 +178,7 @@ class Store {
     }
     s.loading = false; this.emit();
     if (!s.index || s.error) return;
+    this.pendingViewed = this.pendingViewed.filter(([x, h, on, initial]) => (x === s ? (s === this.current && this.pageViewed(h, on, initial), false) : true));
     if (!s.refs) s.refsReady = this.initRefs(s, s.index);
     void this.prewarm(s);
   }
@@ -270,6 +284,76 @@ class Store {
     if (old.length) await chrome.storage.local.remove(old);
   }
 
+  // ---- 疑点与审阅进度 ----
+  setTab(t: Tab) { this.tab = t; this.emit(); }
+  private setReview(s: Session, r: Review) {
+    s.review = r;
+    this.emit();
+    void this.saveReview(s);
+  }
+  private async saveReview(s: Session) {
+    await chrome.storage.local.set({ [REVIEW_PREFIX + s.key]: { at: Date.now(), by: this.writer, review: s.review } }).catch(() => this.say('审阅记录未能保存到本机'));
+    const all = (await chrome.storage.local.get(null)) as Record<string, { at: number }>;
+    const old = Object.keys(all).filter((x) => x.startsWith(REVIEW_PREFIX)).sort((a, b) => all[b]!.at - all[a]!.at).slice(200);
+    if (old.length) await chrome.storage.local.remove(old);
+  }
+  markFinding(s: Session, id: string, status: FindingStatus) { this.setReview(s, { ...s.review, findings: s.review.findings.map((f) => (f.id === id ? { ...f, status } : f)) }); }
+  findIssues() { this.ask(ISSUES_PROMPT, { scope: 'mr', noJump: true, title: '检查整个 MR' }); }
+  /** 仅统计本机记录，不上传。 */
+  async stats(): Promise<Record<FindingStatus, number>> {
+    const n: Record<FindingStatus, number> = { open: 0, confirmed: 0, false: 0, todo: 0 };
+    for (const [k, v] of Object.entries(await chrome.storage.local.get(null))) if (k.startsWith(REVIEW_PREFIX)) (v as { review: Review }).review.findings.forEach((f) => { n[f.status]++; });
+    return n;
+  }
+  setViewed(s: Session, files: IndexedFile[], on: boolean) {
+    this.setReview(s, setViewed(s.index!, s.review, files, on));
+    if (this.tabId != null) void this.send(this.tabId, { type: 'setViewed', hashes: files.map((f) => f.hash), on }).catch(() => {});
+  }
+  /** initial：页面上已有的勾选。页面可能仍停留在旧版本，因此不能据此认定改动过的文件已重新看过。 */
+  private pageViewed(hashes: string[], on: boolean, initial = false) {
+    const s = this.current;
+    if (!s) return;
+    if (!s.index) { // 索引未完成时先记下，完成后再合并
+      this.pendingViewed.push([s, hashes, on, initial]);
+      return;
+    }
+    const files = hashes.map((h) => s.index!.byHash.get(h)).filter((f): f is IndexedFile => {
+      const v = f && viewState(s.index!, s.review, f);
+      return !!v && (initial ? v === 'none' : (v === 'viewed') !== on);
+    });
+    if (files.length) this.setReview(s, setViewed(s.index, s.review, files, on));
+  }
+  private pendingViewed: [Session, string[], boolean, boolean][] = [];
+  openFile(f: IndexedFile) {
+    const line = f.lines.find((l) => l.type !== 'ctx') ?? f.lines[0];
+    const no = line?.type === 'del' ? line.oldNo : line?.newNo;
+    if (line && no != null) void this.goto({ path: f.path, from: no, to: no, old: line.type === 'del', file: f, line });
+  }
+  nextFile(s: Session) {
+    const f = nextUnviewed(s.index!, s.review, this.loc?.hash);
+    if (!f) return this.say('所有文件都看完了');
+    if (f.lines.length) this.openFile(f); else this.say(`${f.path} 没有可用 diff，请在页面上查看`);
+  }
+  /** 由用户在编辑框中确认后调用。 */
+  async publish(s: Session, kind: 'draft' | 'comment', text: string, at?: Citation, finding?: Finding) {
+    const ix = s.index, tabId = this.tabId;
+    if (!ix || tabId == null || s !== this.current) throw new Error('请先回到该 MR 的页面');
+    if (s.newSha) throw new Error('MR 有新提交，请先更新');
+    const position = at ? notePosition(ix, at) : null;
+    if (at && !position) throw new Error('无法确定评论位置，可取消勾选后作为整体评论发布');
+    const body = escapeQuickActions(text.trim());
+    await this.ensureContentScript(tabId);
+    let r: PostResult;
+    try {
+      r = await this.send<PostResult>(tabId, { type: 'post', path: `${mrPath(s.ref)}/${kind === 'draft' ? 'draft_notes' : 'discussions'}`, body: { [kind === 'draft' ? 'note' : 'body']: body, ...(position && { position }) } });
+    } catch { throw new Error('没有收到 GitLab 的响应，评论可能已经发出，请刷新页面确认后再重试'); }
+    if (r.status < 200 || r.status >= 300) {
+      throw new Error(r.status === 401 || r.status === 403 ? '没有评论权限，或登录已过期' : `GitLab 未接受评论${r.status ? `（HTTP ${r.status}）` : ''}：${r.error ?? '未知原因'}`);
+    }
+    if (finding) this.setReview(s, { ...s.review, findings: s.review.findings.map((f) => (f.id === finding.id ? { ...f, status: f.status === 'open' ? 'confirmed' : f.status, published: { kind, at: Date.now() } } : f)) });
+    this.say(kind === 'draft' ? '已存为待提交评论，刷新页面后可见；在 GitLab 提交审阅后其他人才能看到' : '评论已发布，刷新页面后可见');
+  }
+
   // ---- LLM ----
   get llm(): LlmConfig | undefined { return this.config.llms.find((l) => l.id === this.config.activeLlm); }
   material(s: Session): Material | null {
@@ -285,7 +369,7 @@ class Store {
     await this.mcpReady; // 工具定义和参考资料也属于缓存前缀，需先就绪
     await s.refsReady;
     if (!this.config.ui.prewarm || !llm || !m || isPlaceholder(llm.apiKey) || s.abort) return;
-    const tools = [...TOOLS, ...bindTools(this.mcp).defs];
+    const tools = [...TOOLS, FINDING_TOOL, ...bindTools(this.mcp).defs];
     const refs = refMessages(s.refs ?? []);
     const messages = refs.length ? [...m.messages, refs[0]!] : m.messages.slice(0, 2);
     const id = llm.id + s.material!.key + (refs[0]?.content ?? '') + tools.map((t) => t.function.name).join();
@@ -313,13 +397,14 @@ class Store {
     if (!this.llm) return this.say('请先配置 LLM');
     const full = this.material(s)?.full ?? false, files = o.files ?? [];
     const info = o.scope ? buildScope(s.index, o.scope, this.effectiveLoc(), full) : this.scopeInfo()!;
-    const picked = o.skills ?? [];
+    const picked = o.skills ?? [], first = this.config.ui.reviewFirst;
     const auto = autoSkills(this.config.skills, [...info.paths, ...files.map((f) => f.path)]).filter((x) => !picked.some((p) => p.id === x.id));
     const skills = [...picked, ...auto];
-    const text = [info.text, attachText(files, full), skills.length && `请同时遵循以下团队规范：\n${skillText(skills)}`].filter(Boolean).join('\n\n');
-    void this.run(s, { question: question.trim(), scopeLabel: info.label, scopeText: text, skills: skills.map((x) => x.name), files: files.map((f) => f.path), noJump: o.noJump, title: o.title });
+    const text = [info.text, attachText(files, full), skills.length && `请同时遵循以下团队规范：\n${skillText(skills)}`,
+      findingsText(s.review.findings.filter((f) => !isHidden(s.index!, s.review, f, first))), first && info.scope === 'mr' && REVIEW_FIRST_NOTE].filter(Boolean).join('\n\n');
+    void this.run(s, { question: question.trim(), scopeLabel: info.label, scopeText: text, skills: skills.map((x) => x.name), files: files.map((f) => f.path), noJump: o.noJump, title: o.title, fromMr: info.scope === 'mr' });
   }
-  guide() { this.ask(guidePrompt(!!this.current?.refs?.length), { scope: 'mr', noJump: true, title: '生成导读' }); }
+  guide() { this.ask(guidePrompt(!!this.current?.refs?.length, this.config.ui.reviewFirst), { scope: 'mr', noJump: true, title: '生成导读' }); }
   retry(turn: Turn) {
     const s = this.current;
     if (!s || s.abort) return;
@@ -329,14 +414,14 @@ class Store {
   stop() { this.current?.abort?.abort(); }
   clear() { const s = this.current; if (!s) return; s.abort?.abort(); s.turns = []; this.persist(s); this.emit(); }
 
-  private async run(s: Session, q: Pick<Turn, 'question' | 'scopeLabel' | 'scopeText' | 'skills' | 'files' | 'noJump' | 'title'>) {
+  private async run(s: Session, q: Pick<Turn, 'question' | 'scopeLabel' | 'scopeText' | 'skills' | 'files' | 'noJump' | 'title' | 'fromMr'>) {
     const { question, scopeLabel, scopeText, noJump } = q;
     const llm = this.llm, ix = s.index!, material = this.material(s);
     if (!llm || !material) return this.say('请先配置 LLM');
     if (isPlaceholder(llm.apiKey)) return this.say(`请先填写 LLM「${llm.name}」的密钥`);
     const abort = (s.abort = new AbortController());
     const started = Date.now(), tabId = this.tabId;
-    const turn: Turn = { id: crypto.randomUUID(), question, scopeLabel, scopeText, headSha: ix.headSha, answer: '', reasoning: '', tools: [], status: 'running', model: llm.name, messages: [], skills: q.skills ?? [], files: q.files ?? [], noJump, title: q.title };
+    const turn: Turn = { id: crypto.randomUUID(), question, scopeLabel, scopeText, headSha: ix.headSha, answer: '', reasoning: '', tools: [], status: 'running', model: llm.name, messages: [], skills: q.skills ?? [], files: q.files ?? [], noJump, title: q.title, fromMr: q.fromMr };
     const content = `${scopeText}\n\n问题：${question}`;
     // 旧版本代码上的对话不再作为依据，避免行号混淆
     const past = s.turns.filter((t) => t.headSha === ix.headSha && t.messages.length).map((t) => t.messages);
@@ -345,7 +430,7 @@ class Store {
 
     // 回答完成后再跳：查找过程中的中间文字也可能带引用，过早跳转会跳错
     const autoJump = () => {
-      if (!this.config.ui.autoJump || noJump || s !== this.current || tabId !== this.tabId) return;
+      if (!this.config.ui.autoJump || noJump || (q.fromMr && this.config.ui.reviewFirst) || s !== this.current || tabId !== this.tabId) return;
       const c = extractCitations(ix, turn.answer).list.find((x) => x.line);
       if (c) void this.goto(c, started);
     };
@@ -366,7 +451,7 @@ class Store {
       const down = this.mcp.filter((m) => m.status !== 'ok').map((m) => m.config.id);
       if (down.length) turn.notice = [turn.notice, `MCP 未连接，本次未使用：${down.join('、')}`].filter(Boolean).join('；');
       const prefix = [...material.messages, ...refMessages(s.refs ?? [])];
-      const tools = [...TOOLS, ...mcp.defs];
+      const tools = [...TOOLS, FINDING_TOOL, ...mcp.defs];
       // 工具定义同样占用上下文，先从总量中扣除
       const budget = { ...llm, contextWindow: llm.contextWindow - estimateTokens(JSON.stringify(tools)) };
       const { history, dropped } = fitHistory(prefix, past, [{ role: 'user', content }], budget);
@@ -374,6 +459,11 @@ class Store {
       const r = await runAgent({
         llm: budget, prefix, history, question: content, tools, signal: abort.signal,
         exec: async (name, args, id) => {
+          if (name === FINDING_TOOL.function.name) {
+            const x = recordFindings(ix, s.review, args, !!q.fromMr, () => crypto.randomUUID());
+            if (x.added) this.setReview(s, x.review);
+            return x.message;
+          }
           const b = mcp.map.get(name);
           if (!b) return runTool(ix, api.readFile, name, args);
           if (b.mode !== 'auto' && !(await approve(id, b.server.config.id, b.tool.name, args))) return '错误：用户拒绝了这次调用，不要重试，请基于已有信息继续。';

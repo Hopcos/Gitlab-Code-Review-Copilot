@@ -12,13 +12,13 @@ export interface Config {
   mcpServers: McpConfig[];
   prompts: { system: string; language: string };
   skills: SkillConfig[];
-  ui: { autoJump: boolean; prewarm: boolean };
+  ui: { autoJump: boolean; prewarm: boolean; reviewFirst: boolean };
 }
 
 export const LLM_DEFAULTS = { contextWindow: 1_048_576, maxOutputTokens: 393_216, fullDiffTokens: 200_000 };
 export const DEFAULT_CONFIG: Config = {
   version: 1, gitlab: { baseUrl: 'https://gitlab.example.com' }, activeLlm: '', llms: [], mcpServers: [],
-  prompts: { system: '', language: 'zh-CN' }, skills: [], ui: { autoJump: true, prewarm: true },
+  prompts: { system: '', language: 'zh-CN' }, skills: [], ui: { autoJump: true, prewarm: true, reviewFirst: false },
 };
 
 const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);

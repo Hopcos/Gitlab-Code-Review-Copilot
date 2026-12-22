@@ -1,16 +1,20 @@
-import { useEffect, useLayoutEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { extractCitations } from '../../lib/citations';
 import { MAX_ROUNDS } from '../../lib/agent';
 import { TOOL_NAMES } from '../../lib/tools';
 import { Answer, answerText, CopyButton } from './Answer';
 import { Composer } from './Composer';
+import { firstCodeBlock, isHidden, viewState } from '../../lib/review';
 import { Refs } from './Refs';
-import { store, type Session, type Turn } from './store';
+import { CommentEditor, Findings, Progress } from './Review';
+import { store, type Tab, type Session, type Turn } from './store';
 
 const fmt = (n: number) => (n >= 10_000 ? `${(n / 10_000).toFixed(1)} 万` : String(n));
 
 function TurnView({ t, s, busy }: { t: Turn; s: Session; busy: boolean }) {
   const stale = !!s.index && t.headSha !== s.index.headSha;
   const running = t.status === 'running';
+  const [edit, setEdit] = useState(false);
   return (
     <article className="turn">
       <div className="q"><span className="chip">{t.scopeLabel}</span>{t.skills?.map((x) => <span className="chip" key={x}>/{x}</span>)}{t.files?.map((x) => <span className="chip" key={x} title={x}>@{x.split('/').pop()}</span>)}{t.title ?? t.question}</div>
@@ -22,7 +26,7 @@ function TurnView({ t, s, busy }: { t: Turn; s: Session; busy: boolean }) {
           <ul>{t.tools.map((x) => <li key={x.id} className={x.state}>{x.label ?? TOOL_NAMES[x.name] ?? x.name} <code>{x.detail}</code>{x.state === 'error' ? ' 未成功' : ''}</li>)}</ul>
         </details>
       )}
-      {t.reasoning.trim() && <details className="steps"><summary>{running && !t.answer ? '正在思考' : '思考过程'}</summary><div className="think">{t.reasoning}</div></details>}
+      {t.reasoning.trim() && !(t.fromMr && store.config.ui.reviewFirst) && <details className="steps"><summary>{running && !t.answer ? '正在思考' : '思考过程'}</summary><div className="think">{t.reasoning}</div></details>}
       {running && !t.answer && !t.reasoning && !t.tools.length && <div className="dim">正在等待 LLM 响应</div>}
       {t.answer && s.index && <Answer text={t.answer} index={s.index} stale={stale} />}
       {running && s.approvals.map((a) => (
@@ -37,10 +41,12 @@ function TurnView({ t, s, busy }: { t: Turn; s: Session; busy: boolean }) {
       {!running && (
         <footer>
           {t.answer && <CopyButton text={() => answerText(t.answer)} />}
+          {t.answer && !stale && <button className="ghost" onClick={() => setEdit(!edit)}>写评论</button>}
           <button className="ghost" disabled={busy} onClick={() => store.retry(t)}>重试</button>
           {t.usage && <span className="dim" title={`其中 ${t.usage.cached} 命中缓存`}>输入 {fmt(t.usage.prompt)}，输出 {fmt(t.usage.completion)} tokens</span>}
         </footer>
       )}
+      {edit && s.index && <CommentEditor s={s} at={extractCitations(s.index, t.answer).list.find((c) => c.line)} initial={answerText(firstCodeBlock(t.answer))} onDone={() => setEdit(false)} />}
     </article>
   );
 }
@@ -66,7 +72,10 @@ export function Chat() {
   if (!s) return <div className="empty">打开一个 GitLab Merge Request 页面，这里会自动显示对应的对话。</div>;
   if (s.error) return <div className="empty"><p className="err" role="alert">{s.error}</p><button onClick={() => void store.load(s)}>重试</button></div>;
   if (!s.index) return <div className="empty">正在读取 MR</div>;
-  const llm = store.llm;
+  const llm = store.llm, tab = store.tab, ix = s.index;
+  const files = ix.files.filter((f) => !f.noise), done = files.filter((f) => viewState(ix, s.review, f) === 'viewed').length;
+  const open = s.review.findings.filter((f) => f.status === 'open' && !isHidden(ix, s.review, f, store.config.ui.reviewFirst)).length;
+  const tabs: [Tab, string][] = [['chat', '对话'], ['findings', `疑点${open ? ` ${open}` : ''}`], ['progress', `进度 ${done}/${files.length}`]];
   return (
     <>
       <div className="status">
@@ -75,6 +84,10 @@ export function Chat() {
         {s.turns.length > 0 && <button className="ghost" onClick={() => store.clear()}>清空</button>}
       </div>
       {s.newSha && <div className="banner">MR 有新提交 <button disabled={s.loading || !!s.abort} onClick={() => void store.load(s)}>{s.loading ? '正在更新' : '更新'}</button></div>}
+      <div className="tabs" role="tablist">{tabs.map(([k, n]) => <button key={k} role="tab" aria-selected={tab === k} onClick={() => store.setTab(k)}>{n}</button>)}</div>
+      {tab === 'findings' && <Findings s={s} />}
+      {tab === 'progress' && <Progress s={s} />}
+      <div className="chat" hidden={tab !== 'chat'}>
       <Refs key={`refs:${s.key}`} s={s} />
       <div className="turns" ref={list} onScroll={(e) => { const x = e.currentTarget; stick.current = x.scrollHeight - x.scrollTop - x.clientHeight < 40; }}>
         {!s.turns.length && <div className="hint">滚动 MR 页面，下方的提问范围会跟着变化。也可以在页面上选中代码，再点「问副驾驶」。<p><button className="primary" disabled={!store.llm} onClick={() => store.guide()}>生成导读</button></p></div>}
@@ -82,6 +95,7 @@ export function Chat() {
       </div>
       {s.canReturn && <button className="return" onClick={() => void store.back()}>返回刚才位置</button>}
       <Composer key={s.key} s={s} />
+      </div>
     </>
   );
 }

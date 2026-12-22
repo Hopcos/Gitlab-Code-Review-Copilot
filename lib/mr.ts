@@ -4,7 +4,7 @@ import { ApiError, getAll, getDiffs, mrPath, type ApiGet, type MrRef } from './g
 export interface IndexedFile extends DiffFile { path: string; hash: string; lines: DiffLine[]; noise: boolean }
 export interface MrIndex {
   ref: MrRef; title: string; description: string; author: string; source: string; target: string;
-  headSha: string; baseSha: string; sourceProjectId: number; targetProjectId: number;
+  headSha: string; baseSha: string; startSha: string; sourceProjectId: number; targetProjectId: number;
   files: IndexedFile[]; byHash: Map<string, IndexedFile>;
   commits: { title: string; message: string }[]; pipeline: string | null;
   discussions: Discussion[];
@@ -35,7 +35,7 @@ export async function loadMr(get: ApiGet, ref: MrRef): Promise<MrIndex> {
   }));
   return {
     ref, title: m.title ?? '', description: m.description ?? '', author: m.author?.name ?? '', source: m.source_branch ?? '', target: m.target_branch ?? '',
-    headSha: m.diff_refs?.head_sha ?? m.sha ?? '', baseSha: m.diff_refs?.base_sha ?? '',
+    headSha: m.diff_refs?.head_sha ?? m.sha ?? '', baseSha: m.diff_refs?.base_sha ?? '', startSha: m.diff_refs?.start_sha ?? '',
     sourceProjectId: m.source_project_id ?? m.project_id, targetProjectId: m.target_project_id ?? m.project_id,
     files, byHash: new Map(files.map((f) => [f.hash, f])),
     commits: commits.map((c) => ({ title: c.title ?? '', message: c.message ?? '' })), pipeline: pipes?.data?.[0]?.status ?? null,

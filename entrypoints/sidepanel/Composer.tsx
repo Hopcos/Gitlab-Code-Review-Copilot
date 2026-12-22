@@ -4,6 +4,7 @@ import { SCOPE_NAMES, type Scope } from '../../lib/context';
 import { findMenu } from '../../lib/menu';
 import type { IndexedFile } from '../../lib/mr';
 import { COMPARE_PROMPT } from '../../lib/prompts';
+import { viewState } from '../../lib/review';
 import { store, type Session } from './store';
 
 const QUICK: { name: string; q: string }[] = [
@@ -34,6 +35,7 @@ export function Composer({ s }: { s: Session }) {
   }, [text]);
 
   const info = store.scopeInfo(), scope = store.effectiveScope(), loc = store.effectiveLoc(), busy = !!s.abort;
+  const cur = store.loc && s.index?.byHash.get(store.loc.hash);
   const auto = store.autoSkills().filter((x) => !skills.some((y) => y.id === x.id));
   const menu = closed ? null : findMenu(text, caret);
   const items = useMemo(() => {
@@ -68,7 +70,10 @@ export function Composer({ s }: { s: Session }) {
         ))}
         {loc && scope !== 'mr' && <button className="scope pin" aria-pressed={!!store.pinned} title="固定后，滚动页面不会改变提问范围" onClick={() => { store.pinned = store.pinned ? null : store.loc; store.emit(); }}>{store.pinned ? '已固定' : '固定'}</button>}
       </div>
-      <div className="where" title={info?.label}>{scope === 'mr' ? '针对整个 MR 提问' : info?.label}</div>
+      <div className="line">
+        <div className="where ellipsis" title={info?.label}>{scope === 'mr' ? '针对整个 MR 提问' : info?.label}</div>
+        {cur && <label className="small" title={cur.path}><input type="checkbox" checked={viewState(s.index!, s.review, cur) === 'viewed'} onChange={(e) => store.setViewed(s, [cur], e.target.checked)} /> 已看完此文件</label>}
+      </div>
       {(skills.length > 0 || files.length > 0 || auto.length > 0) && (
         <div className="picks">
           {skills.map((x) => <button key={x.id} className="pick" title="点击移除" aria-label={`移除 SKILL ${x.name}`} onClick={() => setSkills(skills.filter((y) => y !== x))}>/{x.name} ×</button>)}

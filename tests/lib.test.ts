@@ -14,6 +14,7 @@ import { autoSkills, globMatch } from '../lib/skills';
 import { attachText, issueKeys } from '../lib/context';
 import { adfToText, htmlToText } from '../lib/richtext';
 import { issueToText, linksIn, pageToText, parseRefs, readRef, refMessages, suggestPages } from '../lib/refs';
+import { emptyReview, escapeQuickActions, findingsText, firstCodeBlock, isHidden, locateFinding, mentions, nextUnviewed, notePosition, POST_PATH, recordFindings, setViewed, viewState } from '../lib/review';
 import { findMenu } from '../lib/menu';
 import { createFetcher } from '../lib/net';
 
@@ -97,7 +98,7 @@ const mrGet: ApiGet = async (p) => {
     { old_path: 'src/a.ts', new_path: 'src/a.ts', diff: D }, { old_path: 'x/b.ts', new_path: 'src/b.ts', renamed_file: true, diff: '@@ -1 +1 @@\n-Foo\n+foo2' },
     { old_path: 'package-lock.json', new_path: 'package-lock.json', diff: '@@ -1 +1 @@\n-1\n+2' }, { old_path: 'big.ts', new_path: 'big.ts', diff: '', too_large: true },
   ] : /discussions/.test(p) ? [{ notes: [{ system: true, body: 'sys' }] }, { notes: [{ body: '为什么', author: { name: 'X' }, resolvable: true, resolved: false, position: { new_path: 'src/a.ts', new_line: 11 } }] }]
-    : /commits|pipelines/.test(p) ? [{ title: 'c1', status: 'failed' }] : { title: 'T', project_id: 7, source_project_id: 8, target_project_id: 7, diff_refs: { head_sha: 'H', base_sha: 'B' } };
+    : /commits|pipelines/.test(p) ? [{ title: 'c1', status: 'failed' }] : { title: 'T', project_id: 7, source_project_id: 8, target_project_id: 7, diff_refs: { head_sha: 'H', base_sha: 'B', start_sha: 'S' } };
   return { status: 200, data, next: '', total: null };
 };
 const load = () => loadMr(mrGet, { origin: 'https://g.x', project: 'a/b', iid: '1' });
@@ -321,4 +322,69 @@ describe('参考资料', () => {
     const s = server((_, a) => ({ isError: false, text: JSON.stringify({ search: { results: [{ id: '9', title: a.cql }] } }) }));
     expect(await suggestPages(s, ['AB-1', '" OR 1'], sig)).toEqual([{ kind: 'page', id: '9', title: 'type = page AND title ~ "AB-1"' }]);
   });
+});
+
+describe('疑点、进度与评论', () => {
+  let n = 0;
+  const id = () => `f${++n}`;
+  const item = (o = {}) => ({ title: '问题', path: 'src/a.ts', line: 11, severity: 'high', detail: 'd', comment: 'c', ...o });
+  it('只收位置真实的疑点，不重复，误报不再提出', async () => {
+    const ix = await load();
+    const a = recordFindings(ix, emptyReview(), { findings: [item(), item({ line: 999 }), item({ title: '' }), item({ line: 11, deleted: true, title: '旧行' }), item({ title: '重复' })] }, true, id);
+    expect(a.added).toBe(2);
+    expect(a.review.findings.map((f) => [f.title, f.old, f.text])).toEqual([['问题', false, 'c'], ['旧行', true, 'b']]);
+    expect(a.message).toContain('不在本 MR 的 diff 中');
+    const judged = { ...a.review, findings: a.review.findings.map((f) => ({ ...f, status: 'false' as const })) };
+    const b = recordFindings(ix, judged, { findings: [item()] }, true, id);
+    expect(b.added).toBe(0);
+    expect(b.message).toMatch(/^错误：.*误报/);
+    expect(findingsText(judged.findings)).toContain('[用户判定为误报] src/a.ts:11');
+    expect(recordFindings(ix, judged, { findings: 'x' }, true, id).message).toContain('不能为空');
+  });
+  it('新提交后按内容重新定位', async () => {
+    const ix = await load(), f = recordFindings(ix, emptyReview(), { findings: [item()] }, true, id).review.findings[0]!;
+    const lines = ix.files[0]!.lines.map((l) => ({ ...l, newNo: l.newNo + 5 }));
+    const v2 = { ...ix, headSha: 'H2', files: [{ ...ix.files[0]!, lines }, ...ix.files.slice(1)] };
+    expect(locateFinding(v2, f)).toMatchObject({ from: 16, line: { text: 'c' } });
+    expect(locateFinding({ ...v2, files: [{ ...ix.files[0]!, lines: [] }] }, f).line).toBeUndefined();
+  });
+  it('进度：改动变化后需重看，锁文件不计入，循环查找下一个', async () => {
+    const ix = await load(), [a, b, lock, big] = ix.files as [any, any, any, any];
+    let r = setViewed(ix, emptyReview(), [a], true);
+    expect([viewState(ix, r, a), viewState(ix, r, b)]).toEqual(['viewed', 'none']);
+    expect(viewState(ix, r, { ...a, diff: a.diff + '+x' })).toBe('changed');
+    expect(nextUnviewed(ix, r)?.path).toBe('src/b.ts');
+    r = setViewed(ix, r, [b], true);
+    expect(nextUnviewed(ix, r, b.hash)?.path).toBe('big.ts');
+    expect(nextUnviewed(ix, setViewed(ix, r, [big], true), lock.hash)).toBeUndefined();
+    expect(viewState({ ...ix, headSha: 'H2' }, setViewed(ix, r, [big], true), big)).toBe('changed');
+  });
+  it('先人后 AI：看完文件前隐藏', async () => {
+    const ix = await load(), r = recordFindings(ix, emptyReview(), { findings: [item()] }, true, id).review, f = r.findings[0]!;
+    expect(isHidden(ix, r, f, true)).toBe(true);
+    expect(isHidden(ix, r, f, false)).toBe(false);
+    expect(isHidden(ix, r, { ...f, fromMr: false }, true)).toBe(false);
+    expect(isHidden(ix, setViewed(ix, r, [ix.files[0]!], true), f, true)).toBe(false);
+    expect(isHidden({ ...ix, files: [{ ...ix.files[0]!, noise: true }] }, r, f, true)).toBe(false);
+  });
+  it('转义后不存在任何会被 GitLab 执行的快捷命令', () => {
+    for (const s of ['/approve', 'a\n/merge\nb', 'a\r/close', 'a\r\n/merge', '```\n/merge\n```', '```\n/a\n```\n/merge', '~~~\n```\n~~~\n/merge', 'x\u2028/merge', '```\n未闭合\n/approve']) {
+      expect(escapeQuickActions(s), JSON.stringify(s)).not.toMatch(/(^|[\r\n\u2028\u2029])\//);
+    }
+    expect(escapeQuickActions('/merge\n```\n/api/x\n```')).toBe('\\/merge\n```\n /api/x\n```');
+    expect(escapeQuickActions('见 src/a.ts 和 a/b')).toBe('见 src/a.ts 和 a/b');
+  });
+  it('识别会通知的人，忽略代码', () => expect(mentions('@all 请看 a@b.com `@Inject` @li.si\n```\n@Test\n```')).toEqual(['@all', '@li.si']));
+  it('评论位置：新增、删除、上下文行', async () => {
+    const ix = await load(), f = ix.files[0]!, at = (i: number) => notePosition(ix, { path: f.path, from: 1, to: 1, old: false, file: f, line: f.lines[i] }) as any;
+    expect(at(2)).toEqual({ position_type: 'text', base_sha: 'B', start_sha: 'S', head_sha: 'H', old_path: 'src/a.ts', new_path: 'src/a.ts', new_line: 11 });
+    expect([at(1).new_line, at(1).old_line]).toEqual([undefined, 11]);
+    expect([at(4).new_line, at(4).old_line]).toEqual([13, 12]);
+    expect(notePosition({ ...ix, startSha: '' }, { path: '', from: 1, to: 1, old: false, file: f, line: f.lines[0] })).toBeNull();
+  });
+  it('页面侧只放行两个评论接口', () => {
+    expect(POST_PATH.test('/api/v4/projects/a%2Fb/merge_requests/1/draft_notes')).toBe(true);
+    for (const p of ['/api/v4/projects/a%2Fb/merge_requests/1/approve', '/api/v4/projects/1/merge_requests/1/merge', '/api/v4/projects/1/merge_requests/1/draft_notes/bulk_publish', '/api/v4/projects/1/merge_requests/1/discussions?x', 'https://e.com/api/v4/projects/1/merge_requests/1/discussions']) expect(POST_PATH.test(p), p).toBe(false);
+  });
+  it('取第一个代码块', () => expect([firstCodeBlock('a\n```md\n评论\n第二行\n```\nb'), firstCodeBlock('无')]).toEqual(['评论\n第二行', '']));
 });

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { describeImport, importConfig, isPlaceholder, LLM_DEFAULTS, missingSecrets, newId, parseConfig, redact, type Config, type LlmConfig } from '../../lib/config';
 import { streamChat } from '../../lib/llm';
 import { McpSettings } from './McpSettings';
@@ -34,6 +34,14 @@ function LlmForm({ init, onDone }: { init?: LlmConfig; onDone: () => void }) {
       <button className="primary" onClick={() => void save()}>保存</button> <button onClick={onDone}>取消</button>
     </div>
   );
+}
+
+function Stats() {
+  const [n, set] = useState<Record<string, number> | null>(null);
+  useEffect(() => { void store.stats().then(set); }, []);
+  if (!n) return null;
+  const judged = n.confirmed! + n.false!;
+  return <p className="dim small">疑点统计（仅本机）：确认 {n.confirmed}，误报 {n.false}，待跟进 {n.todo}，待判断 {n.open}{judged > 0 && `；误报率 ${Math.round((n.false! / judged) * 100)}%`}</p>;
 }
 
 function Share() {
@@ -121,6 +129,8 @@ export function Settings({ first }: { first: boolean }) {
           <h2>行为</h2>
           <label className="check"><input type="checkbox" checked={c.ui.autoJump} onChange={(e) => void store.patch({ ui: { ...c.ui, autoJump: e.target.checked } })} /> 提问后自动跳到最相关的代码</label>
           <label className="check"><input type="checkbox" checked={c.ui.prewarm} onChange={(e) => void store.patch({ ui: { ...c.ui, prewarm: e.target.checked } })} /> 打开 MR 后预热，缩短首次提问的等待</label>
+          <label className="check"><input type="checkbox" checked={c.ui.reviewFirst} onChange={(e) => void store.patch({ ui: { ...c.ui, reviewFirst: e.target.checked } })} /> 先人后 AI：检查整个 MR 得到的疑点，看完对应文件后才显示</label>
+          <Stats />
         </section>
         <Share />
         <Import first={false} />

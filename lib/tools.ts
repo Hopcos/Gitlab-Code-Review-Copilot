@@ -16,7 +16,7 @@ export const TOOLS: ToolDef[] = [
   }, ['path']),
   def('get_discussions', '读取本 MR 已有的讨论。', { path: str('只看某个文件的讨论，可省略') }),
 ];
-export const TOOL_NAMES: Record<string, string> = { search_diff: '搜索 diff', read_diff: '读取 diff', read_file: '读取文件', get_discussions: '读取讨论' };
+export const TOOL_NAMES: Record<string, string> = { record_findings: '记录疑点', search_diff: '搜索 diff', read_diff: '读取 diff', read_file: '读取文件', get_discussions: '读取讨论' };
 
 const LIMIT = 60_000;
 const cut = (s: string) => (s.length > LIMIT ? s.slice(0, LIMIT) + '\n…（内容过长，已截断）' : s);
