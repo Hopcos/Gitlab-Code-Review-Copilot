@@ -9,6 +9,10 @@ import { fitHistory, MAX_ROUNDS, runAgent } from '../lib/agent';
 import type { ChatMessage } from '../lib/llm';
 import { loadMr } from '../lib/mr';
 import { runTool, TOOLS } from '../lib/tools';
+import { bindTools, compactJson, McpClient, setToolMode, toolKind, toolMode, type McpServerState } from '../lib/mcp';
+import { autoSkills, globMatch } from '../lib/skills';
+import { attachText, issueKeys } from '../lib/context';
+import { findMenu } from '../lib/menu';
 import { createFetcher } from '../lib/net';
 
 const D = '@@ -10,3 +10,4 @@ fn\n a\n-b\n+c\n+--- d\n e\n\\ No newline at end of file\n';
@@ -173,5 +177,82 @@ describe('对话循环', () => {
     const t = (n: number): ChatMessage[] => [{ role: 'user', content: 'a'.repeat(n) }];
     const r = fitHistory([], [t(30_000), t(3000)], t(10), { ...llm, contextWindow: 16_384, maxOutputTokens: 4096 });
     expect(r).toMatchObject({ dropped: 1, history: [{ role: 'user' }] });
+  });
+});
+
+describe('MCP 权限', () => {
+  const T = (name: string, annotations = {}) => ({ name, annotations });
+  const c = { id: 'j', url: 'http://h/mcp' };
+  it('按名称区分查询与修改', () => {
+    for (const n of ['jira_get_issue_links', 'confluence_search', 'listUsers', 'jira_get_transitions']) expect(toolKind(T(n)), n).toBe('query');
+    for (const n of ['jira_transition_issue', 'jira_link_issues', 'jira_add_comment', 'deletePage', 'jira_move_issues_to_sprint']) expect(toolKind(T(n)), n).toBe('mutate');
+    expect(toolKind(T('foo'))).toBe('unknown');
+    expect(toolKind(T('foo', { readOnlyHint: true }))).toBe('query');
+    expect(toolKind(T('get_x', { destructiveHint: true }))).toBe('mutate');
+  });
+  it('修改类工具即使写入免确认清单，仍需确认', () => {
+    expect(toolMode(c, T('get_a'))).toBe('auto');
+    expect(toolMode(c, T('delete_a'))).toBe('off');
+    expect(toolMode({ ...c, enabledTools: ['delete_a'], autoApprove: ['delete_a'] }, T('delete_a'))).toBe('confirm');
+    expect(toolMode({ ...c, enabledTools: ['get_a'], autoApprove: [] }, T('get_a'))).toBe('confirm');
+  });
+  it('修改单个工具不影响其他工具', () => {
+    const all = [T('get_a'), T('get_b'), T('add_c')];
+    const n = setToolMode(c, all, 'get_a', 'off');
+    expect(all.map((t) => toolMode(n, t))).toEqual(['off', 'auto', 'off']);
+    expect(all.map((t) => toolMode(setToolMode(n, all, 'add_c', 'confirm'), t))).toEqual(['off', 'auto', 'confirm']);
+  });
+  it('绑定名称唯一且可还原', () => {
+    const st = (id: string, tools: string[]): McpServerState => ({ config: { id, url: c.url }, client: null as never, status: 'ok', tools: tools.map((x) => T(x)) });
+    const long = 'get_' + 'x'.repeat(80);
+    const { defs, map } = bindTools([st('a', ['get_a', long + '1', long + '2']), st('中文', ['get_a'])]);
+    expect(new Set(defs.map((d) => d.function.name)).size).toBe(4);
+    expect(defs.every((d) => /^[\w-]{1,64}$/.test(d.function.name))).toBe(true);
+    expect(map.get('mcp2_get_a')!.server.config.id).toBe('中文');
+  });
+  it('精简 JSON，非 JSON 原样保留', () => {
+    expect(compactJson('{"a":1,"self":"u","b":null,"c":{"avatarUrls":{"x":1}},"d":[{},0,false]}')).toBe('{"a":1,"d":[0,false]}');
+    expect(compactJson('hello')).toBe('hello');
+  });
+  it('会话过期时重新握手并重试一次', async () => {
+    let n = 0; const log: string[] = [];
+    vi.stubGlobal('fetch', async (_: string, i: RequestInit) => {
+      const m = JSON.parse(i.body as string), sid = (i.headers as Record<string, string>)['Mcp-Session-Id'];
+      log.push(m.method);
+      if (m.method === 'initialize') return new Response(JSON.stringify({ id: m.id, result: { protocolVersion: '2025-06-18' } }), { headers: { 'content-type': 'application/json', 'mcp-session-id': `s${++n}` } });
+      if (m.id === undefined) return new Response(null, { status: 202 });
+      if (sid === 's1') return new Response('', { status: 404 });
+      return new Response(`data: ${JSON.stringify({ id: m.id, result: { isError: true, content: [{ type: 'text', text: '无权限' }] } })}\n\n`, { headers: { 'content-type': 'text/event-stream' } });
+    });
+    expect(await new McpClient(c).callTool('get_a', {}, new AbortController().signal)).toBe('错误：无权限');
+    expect(log.filter((x) => x === 'tools/call')).toHaveLength(2);
+    vi.unstubAllGlobals();
+  });
+});
+
+describe('SKILL 与输入菜单', () => {
+  it('路径匹配', () => {
+    const yes = [['**/order/**', 'src/order/a.ts'], ['**/order/**', 'order/a/b.ts'], ['*.ts', 'x/y/a.ts'], ['src/*/a.?s', 'src/m/a.ts'], ['**/*.{ts,sql}', 'a.sql'], ['src/', 'src/a/b']];
+    const no = [['**/order/**', 'src/orderx/a.ts'], ['src/*.ts', 'src/a/b.ts'], ['*.ts', 'a.tsx'], ['', 'a']];
+    for (const [g, p] of yes) expect(globMatch(g!, p!), `${g} ${p}`).toBe(true);
+    for (const [g, p] of no) expect(globMatch(g!, p!), `${g} ${p}`).toBe(false);
+  });
+  it('恶意模式不会卡死', () => { const t = performance.now(); globMatch('**/'.repeat(60) + '*a*a*a*a*b', 'a/'.repeat(60) + 'a'.repeat(200)); expect(performance.now() - t).toBeLessThan(200); });
+  it('只有启用且匹配的才自动生效；配置缺指令时报错', () => {
+    const s = cfg({ skills: [{ id: 'a', match: ['*.ts'], instructions: 'x' }, { id: 'b', match: ['*.ts'], instructions: 'x', enabled: false }, { id: 'c', instructions: 'x' }] }).skills;
+    expect(autoSkills(s, ['q/a.ts']).map((x) => x.id)).toEqual(['a']);
+    expect(() => cfg({ skills: [{ id: 'a' }] })).toThrow('instructions');
+  });
+  it('触发位置', () => {
+    expect(findMenu('/', 1)).toEqual({ kind: '/', start: 0, query: '' });
+    expect(findMenu('看 @Serv', 7)).toEqual({ kind: '@', start: 2, query: 'serv' });
+    expect(findMenu('看 @src/a', 8)).toMatchObject({ kind: '@', query: 'src/a' });
+    for (const t of ['a@b', 'src/a', '1 / 2', '/a b']) expect(findMenu(t, t.length), t).toBeNull();
+  });
+  it('提取单号与指定文件', async () => {
+    const ix = await load();
+    expect(issueKeys({ ...ix, title: 'ORDER-12 用 UTF-8', source: 'feature/ABC-3-x' })).toEqual(['ORDER-12', 'ABC-3']);
+    expect(attachText([ix.files[0]!], true)).not.toContain('| c');
+    expect(attachText([ix.files[0]!, ix.files[3]!], false)).toMatch(/\+11\| c[\s\S]*big\.ts（无可用 diff/);
   });
 });

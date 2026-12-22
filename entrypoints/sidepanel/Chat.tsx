@@ -1,17 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef } from 'react';
 import { MAX_ROUNDS } from '../../lib/agent';
-import { SCOPE_NAMES, type Scope } from '../../lib/context';
 import { TOOL_NAMES } from '../../lib/tools';
 import { Answer, answerText, CopyButton } from './Answer';
+import { Composer, GUIDE_PROMPT } from './Composer';
 import { store, type Session, type Turn } from './store';
 
-const QUICK: { name: string; q: string; scope?: Scope }[] = [
-  { name: '解释这段', q: '解释这段改动做了什么、为什么这样改。' },
-  { name: '影响范围', q: '这段改动会影响哪些调用方和功能？请查找相关代码后回答。' },
-  { name: '潜在问题', q: '这段改动有哪些潜在问题？按严重程度排列，写明触发条件。' },
-  { name: '缺少哪些测试', q: '这段改动缺少哪些测试？只列出有价值的用例，并说明本 MR 是否已覆盖。' },
-  { name: '起草评论', q: '针对这段改动中最值得提出的一个问题，起草一条 Code Review 评论。语气友好、具体、可执行。把评论正文放在一个代码块中，方便我复制；如果没有值得提的问题就直说。' },
-];
 const fmt = (n: number) => (n >= 10_000 ? `${(n / 10_000).toFixed(1)} 万` : String(n));
 
 function TurnView({ t, s, busy }: { t: Turn; s: Session; busy: boolean }) {
@@ -19,18 +12,25 @@ function TurnView({ t, s, busy }: { t: Turn; s: Session; busy: boolean }) {
   const running = t.status === 'running';
   return (
     <article className="turn">
-      <div className="q"><span className="chip">{t.scopeLabel}</span>{t.question}</div>
+      <div className="q"><span className="chip">{t.scopeLabel}</span>{t.skills?.map((x) => <span className="chip" key={x}>/{x}</span>)}{t.files?.map((x) => <span className="chip" key={x} title={x}>@{x.split('/').pop()}</span>)}{t.question === GUIDE_PROMPT ? '生成导读' : t.question}</div>
       {stale && <div className="note">该回答基于旧版本代码，可能已过期</div>}
       {t.notice && <div className="note">{t.notice}</div>}
       {t.tools.length > 0 && (
         <details className="steps">
-          <summary>{running && !t.answer ? '正在查找相关代码' : '查找过程'}（{t.tools.length} 步）</summary>
-          <ul>{t.tools.map((x) => <li key={x.id} className={x.state}>{TOOL_NAMES[x.name] ?? x.name} <code>{x.detail}</code>{x.state === 'error' ? ' 未成功' : ''}</li>)}</ul>
+          <summary>{running && !t.answer ? '正在查找相关信息' : '查找过程'}（{t.tools.length} 步）</summary>
+          <ul>{t.tools.map((x) => <li key={x.id} className={x.state}>{x.label ?? TOOL_NAMES[x.name] ?? x.name} <code>{x.detail}</code>{x.state === 'error' ? ' 未成功' : ''}</li>)}</ul>
         </details>
       )}
       {t.reasoning.trim() && <details className="steps"><summary>{running && !t.answer ? '正在思考' : '思考过程'}</summary><div className="think">{t.reasoning}</div></details>}
       {running && !t.answer && !t.reasoning && !t.tools.length && <div className="dim">正在等待 LLM 响应</div>}
       {t.answer && s.index && <Answer text={t.answer} index={s.index} stale={stale} />}
+      {running && s.approvals.map((a) => (
+        <div className="approve" key={a.id} role="group" aria-label="确认工具调用">
+          <div>AI 请求调用 <b>{a.server} · {a.tool}</b></div>
+          <pre>{a.args}</pre>
+          <button className="primary" onClick={() => a.decide(true)}>允许这一次</button> <button onClick={() => a.decide(false)}>拒绝</button>
+        </div>
+      ))}
       {t.status === 'error' && <div className="err" role="alert">{t.error}</div>}
       {t.status === 'stopped' && <div className="dim">已停止</div>}
       {!running && (
@@ -56,35 +56,6 @@ function Coverage({ s }: { s: Session }) {
   );
 }
 
-function Composer({ s }: { s: Session }) {
-  const [text, setText] = useState('');
-  const box = useRef<HTMLTextAreaElement>(null);
-  useEffect(() => { if (store.focusTick) box.current?.focus(); }, [store.focusTick]);
-  useLayoutEffect(() => { const b = box.current; if (b) { b.style.height = 'auto'; b.style.height = `${Math.min(b.scrollHeight, 180)}px`; } }, [text]);
-  const info = store.scopeInfo(), scope = store.effectiveScope(), loc = store.effectiveLoc();
-  const busy = !!s.abort;
-  const send = () => { if (busy || !text.trim()) return; store.ask(text); setText(''); };
-  const avail = (k: Scope) => k === 'mr' || (k === 'selection' ? !!loc?.selection : !!loc);
-  return (
-    <div className="composer">
-      <div className="scopes" role="group" aria-label="提问范围">
-        {(Object.keys(SCOPE_NAMES) as Scope[]).filter((k) => k !== 'selection' || avail(k)).map((k) => (
-          <button key={k} className="scope" aria-pressed={scope === k} disabled={!avail(k)} onClick={() => { store.scopeMode = store.scopeMode === k ? 'auto' : k; store.emit(); }}>{SCOPE_NAMES[k]}</button>
-        ))}
-        {loc && scope !== 'mr' && <button className="scope pin" aria-pressed={!!store.pinned} title="固定后，滚动页面不会改变提问范围" onClick={() => { store.pinned = store.pinned ? null : store.loc; store.emit(); }}>{store.pinned ? '已固定' : '固定'}</button>}
-      </div>
-      <div className="where" title={info?.label}>{scope === 'mr' ? '针对整个 MR 提问' : info?.label}</div>
-      <textarea ref={box} rows={2} value={text} placeholder="输入问题，Enter 发送，Shift+Enter 换行" aria-label="问题"
-        onChange={(e) => setText(e.target.value)}
-        onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); send(); } }} />
-      <div className="bar">
-        <div className="quick">{QUICK.map((q) => <button key={q.name} disabled={busy} onClick={() => store.ask(q.q, q.scope)}>{q.name}</button>)}</div>
-        {busy ? <button className="primary" onClick={() => store.stop()}>停止</button> : <button className="primary" disabled={!text.trim()} onClick={send}>发送</button>}
-      </div>
-    </div>
-  );
-}
-
 export function Chat() {
   const s = store.current;
   const list = useRef<HTMLDivElement>(null);
@@ -104,7 +75,7 @@ export function Chat() {
       </div>
       {s.newSha && <div className="banner">MR 有新提交 <button disabled={s.loading || !!s.abort} onClick={() => void store.load(s)}>{s.loading ? '正在更新' : '更新'}</button></div>}
       <div className="turns" ref={list} onScroll={(e) => { const x = e.currentTarget; stick.current = x.scrollHeight - x.scrollTop - x.clientHeight < 40; }}>
-        {!s.turns.length && <div className="hint">滚动 MR 页面，下方的提问范围会跟着变化。也可以在页面上选中代码，再点「问副驾驶」。</div>}
+        {!s.turns.length && <div className="hint">滚动 MR 页面，下方的提问范围会跟着变化。也可以在页面上选中代码，再点「问副驾驶」。<p><button className="primary" disabled={!store.llm} onClick={() => store.ask(GUIDE_PROMPT, { scope: 'mr', noJump: true })}>生成导读</button></p></div>}
         {s.turns.map((t) => <TurnView key={t.id} t={t} s={s} busy={!!s.abort} />)}
       </div>
       {s.canReturn && <button className="return" onClick={() => void store.back()}>返回刚才位置</button>}

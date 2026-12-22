@@ -24,7 +24,7 @@ export interface AgentEvents {
 }
 export interface AgentInput {
   llm: LlmConfig; prefix: ChatMessage[]; history: ChatMessage[]; question: string; tools: ToolDef[];
-  exec: (name: string, args: Record<string, unknown>) => Promise<string>; signal: AbortSignal; on: AgentEvents;
+  exec: (name: string, args: Record<string, unknown>, id: string) => Promise<string>; signal: AbortSignal; on: AgentEvents;
 }
 
 /** 返回本轮新增的消息，供后续轮次使用；truncated 表示输出被长度上限截断。 */
@@ -46,9 +46,11 @@ export async function runAgent(a: AgentInput): Promise<{ messages: ChatMessage[]
     const results = await Promise.all(r.toolCalls.map(async (c) => {
       let args: Record<string, unknown> = {}, out: string;
       try {
-        args = JSON.parse(c.function.arguments || '{}');
+        const v: unknown = JSON.parse(c.function.arguments || '{}');
+        if (!v || typeof v !== 'object' || Array.isArray(v)) throw new SyntaxError();
+        args = v as Record<string, unknown>;
         a.on.onTool(c.id, c.function.name, args, 'running');
-        out = await a.exec(c.function.name, args);
+        out = await a.exec(c.function.name, args, c.id);
       } catch (e) { out = `错误：${e instanceof SyntaxError ? '参数不是有效 JSON' : e instanceof Error ? e.message : String(e)}`; }
       a.on.onTool(c.id, c.function.name, args, out.startsWith('错误') ? 'error' : 'ok');
       return out;

@@ -3,6 +3,7 @@ export interface LlmConfig {
   contextWindow: number; maxOutputTokens: number; fullDiffTokens: number;
 }
 export interface McpConfig { id: string; enabled?: boolean; url: string; headers?: Record<string, string>; enabledTools?: string[]; autoApprove?: string[] }
+export interface SkillConfig { id: string; name: string; description: string; match: string[]; instructions: string; tools: string[]; enabled: boolean }
 export interface Config {
   version: 1;
   gitlab: { baseUrl: string };
@@ -10,7 +11,7 @@ export interface Config {
   llms: LlmConfig[];
   mcpServers: McpConfig[];
   prompts: { system: string; language: string };
-  skills: { id: string; [k: string]: unknown }[];
+  skills: SkillConfig[];
   ui: { autoJump: boolean; prewarm: boolean };
 }
 
@@ -40,6 +41,10 @@ function positiveInt(v: unknown, dflt: number, where: string, min = 1): number {
   return v as number;
 }
 
+function strList(v: unknown, where: string): string[] {
+  if (!Array.isArray(v) || v.some((x) => typeof x !== 'string')) throw new Error(`${where} 必须是字符串数组`);
+  return v;
+}
 /** 校验并补全默认值。错误信息不包含配置内容，避免带出密钥。 */
 export function normalizeConfig(raw: unknown): Config {
   if (!isObj(raw)) throw new Error('配置必须是 JSON 对象');
@@ -61,10 +66,17 @@ export function normalizeConfig(raw: unknown): Config {
   });
   const mcpServers: McpConfig[] = (raw.mcpServers ?? []).map((m: any, i: number) => {
     if (!isObj(m)) throw new Error(`mcpServers[${i}] 必须是对象`);
-    return { ...m, id: m.id, url: httpUrl(m.url, `mcpServers[${i}].url`) };
+    const at = `mcpServers[${i}]`;
+    if (m.headers !== undefined && (!isObj(m.headers) || Object.values(m.headers).some((v) => typeof v !== 'string'))) throw new Error(`${at}.headers 必须是文本键值对`);
+    for (const k of ['enabledTools', 'autoApprove']) if (m[k] !== undefined) strList(m[k], `${at}.${k}`);
+    return { ...m, id: m.id, url: httpUrl(m.url, `${at}.url`) };
   });
-  const skills = raw.skills ?? [];
-  if (skills.some((s: unknown) => !isObj(s))) throw new Error('skills 的条目必须是对象');
+  const skills: SkillConfig[] = (raw.skills ?? []).map((s: any, i: number) => {
+    const at = `skills[${i}]`;
+    if (!isObj(s)) throw new Error(`${at} 必须是对象`);
+    if (typeof s.instructions !== 'string' || !s.instructions.trim()) throw new Error(`${at} 缺少 instructions`);
+    return { ...s, id: s.id, name: String(s.name || s.id), description: String(s.description ?? ''), instructions: s.instructions, match: strList(s.match ?? [], `${at}.match`), tools: strList(s.tools ?? [], `${at}.tools`), enabled: s.enabled !== false };
+  });
   uniqueIds(llms, 'llms'); uniqueIds(mcpServers, 'mcpServers'); uniqueIds(skills, 'skills');
   const activeLlm = raw.activeLlm || llms[0]?.id || '';
   if (activeLlm && !llms.some((l) => l.id === activeLlm)) throw new Error('activeLlm 未指向已配置的 LLM');
@@ -143,3 +155,10 @@ export function describeImport(cur: Config, incoming: Config): string[] {
   ];
 }
 export const serviceOrigins = (c: Config) => [...new Set([...c.llms.map((l) => l.baseUrl), ...c.mcpServers.filter((m) => m.enabled !== false).map((m) => m.url)].map((u) => { const x = new URL(u); return `${x.protocol}//${x.hostname}/*`; }))];
+/** 由名称生成不重复的 id。 */
+export function newId(name: string, used: string[], fallback: string): string {
+  const base = name.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '') || fallback;
+  let id = base;
+  for (let i = 2; used.includes(id); i++) id = `${base}-${i}`;
+  return id;
+}

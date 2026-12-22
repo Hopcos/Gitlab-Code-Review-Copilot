@@ -83,6 +83,11 @@ async function mockLlm(req, res) {
   const send = (delta, finish) => res.write(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: finish ?? null }] })}\n\n`);
   const end = () => { res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 1234, completion_tokens: 56, prompt_tokens_details: { cached_tokens: 1000 } } })}\n\ndata: [DONE]\n\n`); res.end(); };
   if (body.max_tokens === 1) { send({ content: 'x' }, 'length'); return end(); }
+  if (q.includes('JIRA') && !afterTool) {
+    const name = body.tools.map((t) => t.function.name).find((n) => n.includes(q.includes('JIRA-W') ? 'update_issue' : 'get_issue'));
+    send({ tool_calls: [{ index: 0, id: `j${llmLog.length}`, type: 'function', function: { name: name ?? 'none', arguments: '{"issueKey":"ABC-1"}' } }] }, 'tool_calls');
+    return end();
+  }
   if (q.includes('SLOW')) { for (let i = 0; i < 100 && !res.destroyed; i++) { send({ content: `字${i} ` }); await new Promise((r) => setTimeout(r, 50)); } return end(); }
   if (q.includes('DELAY')) await new Promise((r) => setTimeout(r, 700));
   if (q.includes('TOOL') && !afterTool) {
@@ -95,10 +100,25 @@ async function mockLlm(req, res) {
   send({}, 'stop');
   end();
 }
+const mcpLog = [];
+async function mockMcp(req, res) {
+  let raw = '';
+  for await (const c of req) raw += c;
+  const m = JSON.parse(raw);
+  if (req.headers.authorization !== 'Bearer mcp-mock-secret') { res.writeHead(401); return res.end(); }
+  if (m.id === undefined) { res.writeHead(202); return res.end(); }
+  const T = (name) => ({ name, description: name, inputSchema: { type: 'object', properties: { issueKey: { type: 'string' } } } });
+  if (m.method === 'tools/call') mcpLog.push(m.params);
+  const result = { initialize: { protocolVersion: '2025-06-18' }, 'tools/list': { tools: [T('get_issue'), T('update_issue')] }, 'tools/call': { content: [{ type: 'text', text: `{"key":"ABC-1","summary":"需求-${m.params?.name}","x":null}` }] } }[m.method];
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  res.end(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: m.id, result })}\n\n`);
+}
+
 const server = createServer({ key: readFileSync(join(tmp, 'k.pem')), cert: readFileSync(join(tmp, 'c.pem')) }, (req, res) => {
   const u = new URL(req.url, 'https://gitlab.example.com');
   if (req.headers.host.startsWith('evil')) { leaked++; return res.end(); }
   if (u.pathname === '/mock-llm/v1/chat/completions') return void mockLlm(req, res);
+  if (u.pathname === '/mcp') return void mockMcp(req, res);
   const json = (d, h = {}) => { res.writeHead(200, { 'content-type': 'application/json', ...h }); res.end(JSON.stringify(d)); };
   if (u.pathname === '/login') { res.writeHead(200, { 'content-type': 'text/html', 'set-cookie': '_gitlab_session=t; path=/; Secure; HttpOnly; SameSite=None' }); return res.end('ok'); }
   if (!u.pathname.startsWith('/api/')) { res.writeHead(200, { 'content-type': 'text/html' }); return res.end(page(IIDS[u.pathname.match(/merge_requests\/(\d+)/)?.[1]])); }
@@ -251,6 +271,89 @@ async function settings(b) {
   await shot(panel, 'dark');
 }
 
+/** MCP 调用与确认、SKILL、@ 文件、导读。 */
+async function phase2(b) {
+  const { panel, errors } = await b.open('303');
+  await importCfg(panel, MOCK);
+  const box = panel.getByLabel('问题'), last = panel.locator('.turn').last();
+  let n = 0;
+  const finished = () => { n++; return until(async () => (await panel.locator('.turn footer').count()) === n, `第 ${n} 轮回答完成`); };
+  const req = (q) => llmLog.filter((x) => x.body.model === 'm' && x.body.messages.some((m) => m.role === 'user' && m.content.includes(q))).at(-1);
+
+  // 查询类工具直接执行，结果已精简
+  await box.fill('JIRA-R 需求是什么'); await box.press('Enter');
+  await finished();
+  check(mcpLog.length === 1 && mcpLog[0].name === 'get_issue', '查询类工具免确认执行');
+  check(req('JIRA-R').body.messages.at(-1).content === '{"key":"ABC-1","summary":"需求-get_issue"}', '结果返回给 LLM');
+  check(!req('JIRA-R').body.tools.some((t) => t.function.name.includes('update_issue')), '修改类工具默认不提供给 LLM');
+
+  // 启用修改类工具，且不能设为免确认
+  await panel.getByRole('button', { name: '设置' }).click();
+  await panel.locator('.tools summary').click();
+  const sel = panel.getByLabel('update_issue 的权限');
+  check((await sel.locator('option').allTextContents()).join() === '关闭,每次确认', '修改类工具没有免确认选项');
+  await sel.selectOption('confirm');
+  // 图形界面添加 SKILL
+  await panel.getByRole('button', { name: '添加 SKILL' }).click();
+  await panel.getByLabel('名称').fill('幂等检查');
+  await panel.getByLabel('指令').fill('检查是否会重复提交');
+  await panel.getByLabel('自动生效的文件').fill('**/module3/**');
+  await panel.getByText('匹配当前 MR 中的 1 个文件').waitFor();
+  await panel.locator('.card').getByRole('button', { name: '保存' }).click();
+  await shot(panel, 'settings2');
+  await panel.getByRole('button', { name: '返回' }).click();
+
+  // 拒绝与允许
+  await box.fill('JIRA-W 第一次'); await box.press('Enter');
+  await panel.locator('.approve').waitFor();
+  check(mcpLog.length === 1, '确认前不得执行');
+  await shot(panel, 'approve');
+  await panel.getByRole('button', { name: '拒绝' }).click();
+  await finished();
+  check(mcpLog.length === 1 && req('JIRA-W 第一次').body.messages.at(-1).content.includes('用户拒绝'), '拒绝后不执行');
+  await box.fill('JIRA-W 第二次'); await box.press('Enter');
+  await panel.getByRole('button', { name: '允许这一次' }).click();
+  await finished();
+  check(mcpLog.length === 2 && mcpLog[1].name === 'update_issue', '允许后执行一次');
+  await box.fill('JIRA-W 第三次'); await box.press('Enter');
+  await panel.locator('.approve').waitFor();
+  await panel.getByRole('button', { name: '停止' }).click();
+  await finished();
+  check(mcpLog.length === 2 && !(await panel.locator('.approve').count()), '停止回答视为拒绝');
+
+  // / 与 @ 菜单
+  await box.pressSequentially('/幂');
+  await panel.locator('.menu li[aria-selected=true]').waitFor();
+  await box.press('Enter');
+  await box.pressSequentially('@service7');
+  await panel.locator('.menu li[aria-selected=true]').waitFor();
+  await shot(panel, 'menu');
+  await box.press('Enter');
+  check((await panel.locator('.pick').allTextContents()).join('|') === '/幂等检查 ×|@Service7.ts ×', '显示已选 SKILL 和文件：' + (await panel.locator('.pick').allTextContents()).join('|'));
+  await box.pressSequentially('SKILL 提问'); await box.press('Enter');
+  await finished();
+  const c1 = req('问题：SKILL 提问').body.messages.findLast((m) => m.role === 'user').content;
+  check(c1.includes('检查是否会重复提交') && c1.includes('- src/module7/Service7.ts'), 'SKILL 与文件进入提问');
+  check(!(await panel.locator('.pick').count()), '发送后清除已选项');
+  // 整个 MR 的导读：自动带上匹配的 SKILL，不自动跳转
+  await panel.getByRole('button', { name: '生成导读' }).click();
+  await finished();
+  check((await last.locator('.q').textContent()) === '整个 MR/幂等检查生成导读', '导读标题：' + (await last.locator('.q').textContent()));
+  await shot(panel, 'phase2');
+  check(!errors.length, `页面报错：${errors.join('；')}`);
+}
+
+async function realJira(b) {
+  const { panel } = await b.open('304');
+  await panel.locator('.composer, .settings').first().waitFor();
+  if (await panel.locator('.settings').count()) await importCfg(panel, JSON.parse(readFileSync('crc-config.local.json', 'utf8')));
+  await panel.getByLabel('问题').fill('用 Jira 工具确认当前连接是否可用：查询当前登录用户即可，只回答“可用”或“不可用”，不要写出用户信息。');
+  await panel.getByRole('button', { name: '发送' }).click();
+  await until(async () => (await panel.locator('.turn footer').count()) === 1, '真实 Jira 作答', 60_000);
+  const steps = await panel.locator('.steps li').evaluateAll((e) => e.map((x) => `${x.className}:${x.textContent}`));
+  check(steps.some((x) => x.startsWith('ok:jira · jira_')), `应成功调用 Jira：${steps.join('|')}`);
+}
+
 async function realLlm(b) {
   const { mr, panel } = await b.open('302');
   await importCfg(panel, JSON.parse(readFileSync('crc-config.local.json', 'utf8')));
@@ -260,19 +363,24 @@ async function realLlm(b) {
   const cites = await panel.locator('button.cite').allTextContents();
   await shot(panel, 'real');
   check(cites.some((c) => c.startsWith('Service30.ts:13')), `真实 LLM 应引用 Service30.ts:13，实际：${cites.join('|') || (await panel.locator('.turn').textContent()).slice(0, 300)}`);
-  await until(async () => inView(await rowTop(mr, 30, 13)), '真实 LLM 回答后自动跳转');
+  // 跳转目标是第一个核对通过的引用；模型先引用哪一处并不固定
+  const [, fi, ln] = cites[0].match(/^Service(\d+)\.ts:(\d+)/);
+  await until(async () => inView(await rowTop(mr, +fi, +ln)), `应自动跳到首个引用 ${cites[0]}；全部引用 ${cites.join('|')}；行位置 ${await rowTop(mr, +fi, +ln)}；提示 ${await panel.locator('.toast').allTextContents()}`);
 }
 
 const results = [];
-const job = async (name, fn) => { try { await fn(); results.push(true); mark(`通过　${name}`); } catch (e) { results.push(false); mark(`失败　${name}：${e.message.split('\n').slice(0, 4).join(' ')}`); } };
-const [b1, b2, b3] = await Promise.all([browser('p1'), browser('p2'), existsSync('crc-config.local.json') ? browser('p3') : null]);
+const only = process.env.CRC_ONLY; // 只运行名称包含该文字的场景
+const job = async (name, fn) => { if (only && !name.includes(only)) return; try { await fn(); results.push(true); mark(`通过　${name}`); } catch (e) { results.push(false); mark(`失败　${name}：${e.message.split('\n').slice(0, 4).join(' ')}`); } };
+const real = existsSync('crc-config.local.json');
+const [b1, b2, b3, b4, b5] = await Promise.all([browser('p1'), browser('p2'), browser('p3'), real ? browser('p4') : null, real ? browser('p5') : null]);
 mark('浏览器已启动');
 { const { mr, panel } = await b1.open('200'); await importCfg(panel, MOCK); await panel.close(); await mr.close(); } // 四个场景共用配置，先导入一次
 try {
   await Promise.all([
     ...Object.entries(IIDS).map(([iid, s]) => job(`交互（${s}）`, () => interactions(b1, iid, s))),
     job('设置与分享', () => settings(b2)),
-    ...(b3 ? [job('真实 LLM 提问', () => realLlm(b3))] : []),
+    job('MCP、SKILL 与导读', () => phase2(b3)),
+    ...(real ? [job('真实 LLM 提问', () => realLlm(b4)), job('真实 LLM 调用真实 Jira', () => realJira(b5))] : []),
   ]);
   await job('安全与缓存', async () => {
     check(!leaked, '不得请求外部图片地址');
@@ -282,7 +390,7 @@ try {
     check(llmLog.some((x) => x.body.max_tokens === 1), '应发送预热请求');
   });
 } finally {
-  await Promise.all([b1, b2, b3].map((b) => b?.ctx.close()));
+  await Promise.all([b1, b2, b3, b4, b5].map((b) => b?.ctx.close()));
   server.closeAllConnections(); server.close();
   rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });
 }

@@ -1,14 +1,10 @@
-import { useState, type ReactNode } from 'react';
-import { describeImport, importConfig, isPlaceholder, LLM_DEFAULTS, missingSecrets, parseConfig, redact, type Config, type LlmConfig } from '../../lib/config';
+import { useState } from 'react';
+import { describeImport, importConfig, isPlaceholder, LLM_DEFAULTS, missingSecrets, newId, parseConfig, redact, type Config, type LlmConfig } from '../../lib/config';
 import { streamChat } from '../../lib/llm';
-import { listTools } from '../../lib/mcp';
+import { McpSettings } from './McpSettings';
+import { PromptSettings, SkillSettings } from './SkillSettings';
 import { store } from './store';
-
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
-
-function Field({ label, children }: { label: string; children: ReactNode }) {
-  return <label className="field"><span>{label}</span>{children}</label>;
-}
+import { errText, Field } from './ui';
 
 function LlmForm({ init, onDone }: { init?: LlmConfig; onDone: () => void }) {
   const [v, set] = useState<LlmConfig>(init ?? { id: '', name: '', type: 'openai-compatible', baseUrl: '', model: '', apiKey: '', ...LLM_DEFAULTS });
@@ -18,12 +14,7 @@ function LlmForm({ init, onDone }: { init?: LlmConfig; onDone: () => void }) {
   const save = async () => {
     try {
       const cfg = store.config;
-      let id = v.id;
-      if (!id) { // 由名称生成 id，并避免重复
-        const base = (v.name || v.model).trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-') || 'llm';
-        id = base;
-        for (let i = 2; cfg.llms.some((l) => l.id === id); i++) id = `${base}-${i}`;
-      }
+      const id = v.id || newId(v.name || v.model, cfg.llms.map((l) => l.id), 'llm');
       const item = { ...v, id };
       await store.saveConfig({ ...cfg, activeLlm: cfg.activeLlm || id, llms: init ? cfg.llms.map((l) => (l.id === init.id ? item : l)) : [...cfg.llms, item] });
       onDone();
@@ -81,7 +72,7 @@ function Import({ first }: { first: boolean }) {
 function JsonEditor() {
   const [text, setText] = useState<string | null>(null);
   const [msg, setMsg] = useState('');
-  if (text === null) return <section><h2>JSON</h2><p className="dim">MCP、SKILL 和提示词目前在 JSON 中编辑。内容会显示密钥。</p><button onClick={() => { setText(JSON.stringify(store.config, null, 2)); setMsg(''); }}>编辑 JSON</button></section>;
+  if (text === null) return <section><h2>JSON</h2><p className="dim">直接编辑全部配置。内容会显示密钥。</p><button onClick={() => { setText(JSON.stringify(store.config, null, 2)); setMsg(''); }}>编辑 JSON</button></section>;
   return (
     <section>
       <h2>JSON</h2>
@@ -122,19 +113,10 @@ export function Settings({ first }: { first: boolean }) {
         ))}
         {edit === '' ? <LlmForm onDone={() => setEdit(null)} /> : <button onClick={() => setEdit('')}>添加 LLM</button>}
       </section>
-      {c.mcpServers.length > 0 && (
-        <section>
-          <h2>MCP</h2>
-          <p className="dim">当前版本仅支持配置和测试连接，对话中暂不调用。</p>
-          {c.mcpServers.map((m) => (
-            <div className="item" key={m.id}><span>{m.id}</span><span className="dim ellipsis" title={m.url}>{m.url}</span>
-              <button className="ghost" onClick={() => void test('mcp:' + m.id, async () => `连接正常，${(await listTools(m, AbortSignal.timeout(30_000))).length} 个工具`)}>测试</button>
-              {tests['mcp:' + m.id] && <small>{tests['mcp:' + m.id]}</small>}
-            </div>
-          ))}
-        </section>
-      )}
       {!first && <>
+        <McpSettings />
+        <SkillSettings />
+        <PromptSettings />
         <section>
           <h2>行为</h2>
           <label className="check"><input type="checkbox" checked={c.ui.autoJump} onChange={(e) => void store.patch({ ui: { ...c.ui, autoJump: e.target.checked } })} /> 提问后自动跳到最相关的代码</label>

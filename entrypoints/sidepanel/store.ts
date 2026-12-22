@@ -1,24 +1,30 @@
 import { runAgent, fitHistory, totalTokens } from '../../lib/agent';
 import { extractCitations, type Citation } from '../../lib/citations';
-import { DEFAULT_CONFIG, isPlaceholder, normalizeConfig, parseConfig, serviceOrigins, type Config, type LlmConfig } from '../../lib/config';
-import { buildMaterial, buildScope, type Material, type Scope } from '../../lib/context';
+import { DEFAULT_CONFIG, isPlaceholder, normalizeConfig, parseConfig, serviceOrigins, type Config, type LlmConfig, type McpConfig, type SkillConfig } from '../../lib/config';
+import { attachText, buildMaterial, buildScope, type Material, type Scope } from '../../lib/context';
 import { ApiError, parseMrUrl, type ApiGet, type MrRef } from '../../lib/gitlab';
 import { streamChat, type ChatMessage, type Usage } from '../../lib/llm';
+import { bindTools, McpClient, type McpServerState } from '../../lib/mcp';
 import { PORT, type PageEvent, type PageRequest } from '../../lib/messages';
-import { loadHeadSha, loadMr, type MrIndex } from '../../lib/mr';
+import { loadHeadSha, loadMr, type IndexedFile, type MrIndex } from '../../lib/mr';
 import { createFetcher } from '../../lib/net';
 import { lineUrl, type JumpResult, type JumpTarget, type Loc } from '../../lib/page';
+import { autoSkills, skillText } from '../../lib/skills';
+import { estimateTokens } from '../../lib/tokens';
 import { runTool, TOOLS } from '../../lib/tools';
 
-export interface ToolRun { id: string; name: string; detail: string; state: 'running' | 'ok' | 'error' }
+export interface ToolRun { id: string; name: string; label?: string; detail: string; state: 'running' | 'ok' | 'error' }
+/** 等待用户确认的 MCP 调用 */
+export interface Approval { id: string; server: string; tool: string; args: string; decide: (ok: boolean) => void }
+export interface AskOptions { scope?: Scope; noJump?: boolean; skills?: SkillConfig[]; files?: IndexedFile[] }
 export interface Turn {
   id: string; question: string; scopeLabel: string; scopeText: string; headSha: string;
   answer: string; reasoning: string; tools: ToolRun[]; status: 'running' | 'done' | 'stopped' | 'error';
-  error?: string; notice?: string; usage?: Usage; model: string; messages: ChatMessage[];
+  error?: string; notice?: string; usage?: Usage; model: string; messages: ChatMessage[]; skills: string[]; files: string[]; noJump?: boolean;
 }
 export interface Session {
   key: string; ref: MrRef; index?: MrIndex; loading: boolean; error?: string; newSha?: string;
-  turns: Turn[]; abort?: AbortController; canReturn: boolean; warm?: string; material?: { key: string; m: Material };
+  turns: Turn[]; abort?: AbortController; canReturn: boolean; warm?: string; material?: { key: string; m: Material }; approvals: Approval[];
 }
 
 const SESSION_PREFIX = 'session:';
@@ -33,6 +39,7 @@ class Store {
   loc: Loc | null = null;
   scopeMode: 'auto' | Scope = 'auto';
   pinned: Loc | null = null;
+  mcp: McpServerState[] = [];
   toast = '';
   focusTick = 0;
 
@@ -59,12 +66,13 @@ class Store {
     const local = await chrome.storage.local.get('config');
     try { if (local.config) this.config = parseConfig(local.config as string); } catch (e) { this.say(`已保存的配置无法读取：${errText(e)}`); }
     this.ready = true;
+    this.syncMcp();
     chrome.tabs.onActivated.addListener(() => void this.syncTab());
     chrome.tabs.onUpdated.addListener((id, info) => { if (id === this.tabId && (info.url || info.status === 'complete')) void this.syncTab(info.status === 'complete'); });
     chrome.windows.onFocusChanged.addListener(() => void this.syncTab());
     chrome.storage.onChanged.addListener((c, area) => { // 其他窗口的侧边栏修改了配置
       if (area !== 'local' || !c.config?.newValue) return;
-      try { this.config = parseConfig(c.config.newValue as string); this.emit(); } catch { /* 忽略 */ }
+      try { this.config = parseConfig(c.config.newValue as string); this.syncMcp(); this.emit(); } catch { /* 忽略 */ }
     });
     setInterval(() => void this.checkNewCommits(), 60_000);
     await this.syncTab();
@@ -91,7 +99,7 @@ class Store {
       this.pinned = null; this.scopeMode = 'auto';
       let s = key ? this.sessions.get(key) : null;
       if (key && !s) {
-        s = { key, ref: ref!, loading: false, canReturn: false, turns: restored };
+        s = { key, ref: ref!, loading: false, canReturn: false, turns: restored, approvals: [] };
         this.sessions.set(key, s);
       }
       this.current = s ?? null;
@@ -148,11 +156,11 @@ class Store {
     try {
       s.index = await loadMr(this.api(s.ref).get, s.ref);
       s.newSha = undefined; s.material = undefined; s.warm = undefined;
-      void this.prewarm(s);
     } catch (e) {
       s.error = e instanceof ApiError && [401, 403, 404].includes(e.status) ? '无法读取该 MR，请确认已登录 GitLab 且有权限' : `读取 MR 失败：${errText(e)}`;
     }
     s.loading = false; this.emit();
+    if (s.index && !s.error) void this.prewarm(s);
   }
   private async checkNewCommits() {
     const s = this.current;
@@ -161,6 +169,24 @@ class Store {
       const sha = await loadHeadSha(this.api(s.ref).get, s.ref);
       if (s.index && sha && sha !== s.index.headSha) { s.newSha = sha; this.emit(); }
     } catch { /* 下次再试 */ }
+  }
+
+  // ---- MCP ----
+  private mcpReady: Promise<unknown> = Promise.resolve();
+  /** 地址或请求头变化时重新连接，仅工具权限变化时沿用现有连接。 */
+  syncMcp(force = false) {
+    const same = (a: McpConfig, b: McpConfig) => a.url === b.url && JSON.stringify(a.headers) === JSON.stringify(b.headers);
+    const jobs: Promise<void>[] = [];
+    this.mcp = this.config.mcpServers.filter((m) => m.enabled !== false).map((config) => {
+      const old = this.mcp.find((s) => s.config.id === config.id && same(s.config, config));
+      if (old && !(force && old.status === 'error')) { old.config = config; return old; }
+      const s: McpServerState = { config, client: new McpClient(config), status: 'loading', tools: [] };
+      const missing = Object.values(config.headers ?? {}).some(isPlaceholder);
+      jobs.push((missing ? Promise.reject(new Error('缺少密钥')) : s.client.listTools())
+        .then((tools) => { s.tools = tools; s.status = 'ok'; }, (e) => { s.status = 'error'; s.error = errText(e); }).then(() => this.emit()));
+      return s;
+    });
+    if (jobs.length) this.mcpReady = Promise.all([this.mcpReady, ...jobs]);
   }
 
   // ---- LLM ----
@@ -175,11 +201,13 @@ class Store {
   /** 让 LLM 提前缓存 diff，缩短首次提问的等待。失败不提示，不影响使用。 */
   private async prewarm(s: Session) {
     const llm = this.llm, m = this.material(s);
+    await this.mcpReady; // 工具定义也属于缓存前缀，需先就绪
     if (!this.config.ui.prewarm || !llm || !m || isPlaceholder(llm.apiKey) || s.abort) return;
-    const id = llm.id + s.material!.key;
+    const tools = [...TOOLS, ...bindTools(this.mcp).defs];
+    const id = llm.id + s.material!.key + tools.map((t) => t.function.name).join();
     if (s.warm === id) return;
     s.warm = id;
-    await streamChat(llm, { messages: m.messages.slice(0, 2), tools: TOOLS, maxTokens: 1, signal: AbortSignal.timeout(180_000) }).catch(() => {});
+    await streamChat(llm, { messages: m.messages.slice(0, 2), tools, maxTokens: 1, signal: AbortSignal.timeout(180_000) }).catch(() => {});
   }
 
   effectiveLoc() { return this.pinned ?? this.loc; }
@@ -193,57 +221,86 @@ class Store {
     const s = this.current;
     return s?.index ? buildScope(s.index, this.effectiveScope(), this.effectiveLoc(), this.material(s)?.full ?? false) : null;
   }
+  autoSkills() { return autoSkills(this.config.skills, this.scopeInfo()?.paths ?? []); }
 
-  ask(question: string, forceScope?: Scope) {
+  ask(question: string, o: AskOptions = {}) {
     const s = this.current;
     if (!s?.index || s.abort || !question.trim()) return;
-    const info = forceScope ? buildScope(s.index, forceScope, this.effectiveLoc(), this.material(s)?.full ?? false) : this.scopeInfo()!;
-    void this.run(s, question.trim(), info.label, info.text);
+    if (!this.llm) return this.say('请先配置 LLM');
+    const full = this.material(s)?.full ?? false, files = o.files ?? [];
+    const info = o.scope ? buildScope(s.index, o.scope, this.effectiveLoc(), full) : this.scopeInfo()!;
+    const picked = o.skills ?? [];
+    const auto = autoSkills(this.config.skills, [...info.paths, ...files.map((f) => f.path)]).filter((x) => !picked.some((p) => p.id === x.id));
+    const skills = [...picked, ...auto];
+    const text = [info.text, attachText(files, full), skills.length && `请同时遵循以下团队规范：\n${skillText(skills)}`].filter(Boolean).join('\n\n');
+    void this.run(s, { question: question.trim(), scopeLabel: info.label, scopeText: text, skills: skills.map((x) => x.name), files: files.map((f) => f.path), noJump: o.noJump });
   }
   retry(turn: Turn) {
     const s = this.current;
     if (!s || s.abort) return;
     s.turns = s.turns.filter((t) => t !== turn);
-    void this.run(s, turn.question, turn.scopeLabel, turn.scopeText);
+    void this.run(s, turn);
   }
   stop() { this.current?.abort?.abort(); }
   clear() { const s = this.current; if (!s) return; s.abort?.abort(); s.turns = []; this.persist(s); this.emit(); }
 
-  private async run(s: Session, question: string, scopeLabel: string, scopeText: string) {
+  private async run(s: Session, q: Pick<Turn, 'question' | 'scopeLabel' | 'scopeText' | 'skills' | 'files' | 'noJump'>) {
+    const { question, scopeLabel, scopeText, noJump } = q;
     const llm = this.llm, ix = s.index!, material = this.material(s);
     if (!llm || !material) return this.say('请先配置 LLM');
     if (isPlaceholder(llm.apiKey)) return this.say(`请先填写 LLM「${llm.name}」的密钥`);
     const abort = (s.abort = new AbortController());
     const started = Date.now(), tabId = this.tabId;
-    const turn: Turn = { id: crypto.randomUUID(), question, scopeLabel, scopeText, headSha: ix.headSha, answer: '', reasoning: '', tools: [], status: 'running', model: llm.name, messages: [] };
+    const turn: Turn = { id: crypto.randomUUID(), question, scopeLabel, scopeText, headSha: ix.headSha, answer: '', reasoning: '', tools: [], status: 'running', model: llm.name, messages: [], skills: q.skills ?? [], files: q.files ?? [], noJump };
     const content = `${scopeText}\n\n问题：${question}`;
     // 旧版本代码上的对话不再作为依据，避免行号混淆
     const past = s.turns.filter((t) => t.headSha === ix.headSha && t.messages.length).map((t) => t.messages);
-    const { history, dropped } = fitHistory(material.messages, past, [{ role: 'user', content }], llm);
-    if (dropped) turn.notice = `对话较长，最早的 ${dropped} 轮未带入本次提问`;
     s.turns = [...s.turns, turn];
     this.emit();
 
-    let jumped = !this.config.ui.autoJump;
-    const tryJump = (final: boolean) => {
-      if (jumped || s !== this.current || tabId !== this.tabId) return;
-      if (!final && !turn.answer.includes(']]')) return;
+    // 回答完成后再跳：查找过程中的中间文字也可能带引用，过早跳转会跳错
+    const autoJump = () => {
+      if (!this.config.ui.autoJump || noJump || s !== this.current || tabId !== this.tabId) return;
       const c = extractCitations(ix, turn.answer).list.find((x) => x.line);
-      if (!c) return;
-      jumped = true;
-      void this.goto(c, started);
+      if (c) void this.goto(c, started);
     };
     const api = this.api(s.ref);
+    /** 会修改数据等需确认的调用，停在这里等用户决定；停止回答视为拒绝。 */
+    const approve = (id: string, server: string, tool: string, args: object) => new Promise<boolean>((resolve) => {
+      const decide = (ok: boolean) => { s.approvals = s.approvals.filter((a) => a.id !== id); abort.signal.removeEventListener('abort', deny); resolve(ok); this.emit(); };
+      const deny = () => decide(false);
+      if (abort.signal.aborted) return resolve(false);
+      abort.signal.addEventListener('abort', deny);
+      s.approvals = [...s.approvals, { id, server, tool, args: JSON.stringify(args, null, 2), decide }];
+      this.emit();
+    });
     try {
+      await Promise.race([this.mcpReady, new Promise((r) => setTimeout(r, 8000))]);
+      abort.signal.throwIfAborted();
+      const mcp = bindTools(this.mcp);
+      const down = this.mcp.filter((m) => m.status !== 'ok').map((m) => m.config.id);
+      if (down.length) turn.notice = [turn.notice, `MCP 未连接，本次未使用：${down.join('、')}`].filter(Boolean).join('；');
+      const tools = [...TOOLS, ...mcp.defs];
+      // 工具定义同样占用上下文，先从总量中扣除
+      const budget = { ...llm, contextWindow: llm.contextWindow - estimateTokens(JSON.stringify(tools)) };
+      const { history, dropped } = fitHistory(material.messages, past, [{ role: 'user', content }], budget);
+      if (dropped) turn.notice = [turn.notice, `对话较长，最早的 ${dropped} 轮未带入本次提问`].filter(Boolean).join('；');
       const r = await runAgent({
-        llm, prefix: material.messages, history, question: content, tools: TOOLS, signal: abort.signal,
-        exec: (name, args) => runTool(ix, api.readFile, name, args),
+        llm: budget, prefix: material.messages, history, question: content, tools, signal: abort.signal,
+        exec: async (name, args, id) => {
+          const b = mcp.map.get(name);
+          if (!b) return runTool(ix, api.readFile, name, args);
+          if (b.mode !== 'auto' && !(await approve(id, b.server.config.id, b.tool.name, args))) return '错误：用户拒绝了这次调用，不要重试，请基于已有信息继续。';
+          return b.server.client.callTool(b.tool.name, args, abort.signal);
+        },
         on: {
           onRound: () => { if (turn.answer) { turn.reasoning += `\n${turn.answer}\n`; turn.answer = ''; } },
           onDelta: (d) => { if (d.content) { turn.answer += d.content; } if (d.reasoning) turn.reasoning += d.reasoning; this.emitSoon(); },
           onTool: (id, name, args, state) => {
             const cur = turn.tools.find((t) => t.id === id);
-            if (cur) cur.state = state; else turn.tools.push({ id, name, state, detail: String(args.query ?? args.path ?? '') });
+            const b = mcp.map.get(name);
+            const detail = b ? Object.entries(args).filter(([, v]) => v != null).map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`).join(' ').slice(0, 200) : String(args.query ?? args.path ?? '');
+            if (cur) cur.state = state; else turn.tools.push({ id, name, state, detail, ...(b && { label: `${b.server.config.id} · ${b.tool.name}` }) });
             this.emitSoon();
           },
           onUsage: (u) => { turn.usage = { prompt: u.prompt, cached: u.cached, completion: (turn.usage?.completion ?? 0) + u.completion }; },
@@ -252,7 +309,7 @@ class Store {
       turn.messages = r.messages;
       turn.status = 'done';
       if (r.truncated) turn.notice = '回答达到长度上限，可能不完整';
-      tryJump(true);
+      autoJump();
     } catch (e) {
       turn.status = abort.signal.aborted ? 'stopped' : 'error';
       if (turn.status === 'error') turn.error = errText(e);
@@ -316,17 +373,22 @@ class Store {
     if (origins.length && !(await chrome.permissions.request({ origins }))) throw new Error('未授权访问所配置的服务地址，配置未保存');
     const gitlabChanged = c.gitlab.baseUrl !== this.config.gitlab.baseUrl;
     this.config = c;
+    this.syncMcp(true);
     await chrome.storage.local.set({ config: JSON.stringify(c) });
     if (gitlabChanged) await this.syncTab();
     this.emit();
     if (this.current?.index) void this.prewarm(this.current);
   }
+  private warmTimer: ReturnType<typeof setTimeout> | undefined;
   /** 只改启用项或开关，不涉及新地址，无需授权。 */
   async patch(p: Partial<Config>) {
     this.config = normalizeConfig({ ...this.config, ...p });
+    this.syncMcp();
     await chrome.storage.local.set({ config: JSON.stringify(this.config) });
     this.emit();
-    if (this.current?.index) void this.prewarm(this.current);
+    // 连续调整多项设置时，只在停下后预热一次
+    clearTimeout(this.warmTimer);
+    this.warmTimer = setTimeout(() => { if (this.current?.index) void this.prewarm(this.current); }, 3000);
   }
   contextUse(s: Session): number {
     const last = [...s.turns].reverse().find((t) => t.usage && t.model === this.llm?.name);
