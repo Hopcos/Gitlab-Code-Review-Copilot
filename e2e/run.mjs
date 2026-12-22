@@ -101,6 +101,8 @@ async function mockLlm(req, res) {
   end();
 }
 const mcpLog = [];
+let pageFixed = false; // 模拟 MCP 修复读取页面的接口
+const DOC_URL = 'https://example.atlassian.net/wiki/spaces/DEMO/pages/1234567890/DEMO-1234+order-service+design';
 async function mockMcp(req, res) {
   let raw = '';
   for await (const c of req) raw += c;
@@ -108,8 +110,12 @@ async function mockMcp(req, res) {
   if (req.headers.authorization !== 'Bearer mcp-mock-secret') { res.writeHead(401); return res.end(); }
   if (m.id === undefined) { res.writeHead(202); return res.end(); }
   const T = (name) => ({ name, description: name, inputSchema: { type: 'object', properties: { issueKey: { type: 'string' } } } });
-  if (m.method === 'tools/call') mcpLog.push(m.params);
-  const result = { initialize: { protocolVersion: '2025-06-18' }, 'tools/list': { tools: [T('get_issue'), T('update_issue')] }, 'tools/call': { content: [{ type: 'text', text: `{"key":"ABC-1","summary":"需求-${m.params?.name}","x":null}` }] } }[m.method];
+  if (m.params?.arguments?.issueKey === 'ABC-1') mcpLog.push(m.params); // 只记录对话中的调用
+  const reply = (isError, o) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { isError, content: [{ type: 'text', text: typeof o === 'string' ? o : JSON.stringify(o) }] } })); };
+  if (m.params?.name === 'confluence_get_page') return pageFixed ? reply(false, { page: { id: '1234567890', title: '下单设计', body: { storage: { value: '<h2>要求</h2><p>全文第二条：失败时拒绝下单</p>' } } } }) : reply(true, 'Jira API Error [410]: gone');
+  if (m.params?.name === 'confluence_search') return reply(false, { search: { results: [{ id: '1234567890', title: '下单设计', excerpt: m.params.arguments.includeBody ? '摘要第一条' : undefined }] } });
+  if (m.params?.arguments?.issueKey === 'ABC-7') return reply(false, { issue: { key: 'ABC-7', fields: { summary: '库存校验', description: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: '工单描述内容' }] }] } } } });
+  const result = { initialize: { protocolVersion: '2025-06-18' }, 'tools/list': { tools: [T('get_issue'), T('update_issue'), T('confluence_get_page'), { ...T('confluence_search'), inputSchema: { type: 'object', properties: { cql: {}, limit: {}, includeBody: {} }, required: ['cql'] } }] }, 'tools/call': { content: [{ type: 'text', text: `{"key":"ABC-1","summary":"需求-${m.params?.name}","x":null}` }] } }[m.method];
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   res.end(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: m.id, result })}\n\n`);
 }
@@ -128,7 +134,7 @@ const server = createServer({ key: readFileSync(join(tmp, 'k.pem')), cert: readF
   if (u.pathname.includes('/repository/files/')) { res.writeHead(200); return res.end('line one\nline two'); }
   if (u.pathname.endsWith('/diffs')) return list(files);
   if (/\/(discussions|commits|pipelines|versions)$/.test(u.pathname)) return list([{}]);
-  if (/\/demo%2Forder-service\/merge_requests\/\d+$/.test(u.pathname)) return json({ title: '下单时支持批量计算', description: '示例', source_branch: 'feat', target_branch: 'main', project_id: 7, diff_refs: { head_sha: head, base_sha: 'base' } });
+  if (/\/demo%2Forder-service\/merge_requests\/\d+$/.test(u.pathname)) return json({ title: /30[56]$/.test(u.pathname) ? `${u.pathname.endsWith('5') ? 'ABC-7' : 'DEMO-1234'} 下单前校验库存` : '下单时支持批量计算', description: u.pathname.endsWith('305') ? `设计见 ${DOC_URL.replace(/[^/]+$/, 'Order+design')}` : '示例', source_branch: 'feat', target_branch: 'main', project_id: 7, diff_refs: { head_sha: head, base_sha: 'base' } });
   res.writeHead(404); res.end('{}');
 });
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -343,6 +349,69 @@ async function phase2(b) {
   check(!errors.length, `页面报错：${errors.join('；')}`);
 }
 
+/** 参考资料：推荐、添加、部分内容、粘贴、MCP 修复后重读、重开保留。 */
+async function references(b) {
+  const { panel, errors } = await b.open('305');
+  await importCfg(panel, MOCK);
+  const refs = panel.locator('.refs'), ask = async (q, n) => { await panel.getByLabel('问题').fill(q); await panel.getByLabel('问题').press('Enter'); await until(async () => (await panel.locator('.turn footer').count()) === n, `${q} 完成`); return llmLog.findLast((x) => x.raw.includes(`问题：${q}`)).body.messages; };
+  await panel.getByRole('button', { name: '全部添加' }).waitFor();
+  check((await panel.locator('.tips .line .ellipsis').allTextContents()).length === 2, '推荐单号与文档，且去重：' + (await panel.locator('.tips .line .ellipsis').allTextContents()).join('|'));
+  await shot(panel, 'refs-tips');
+  await panel.getByRole('button', { name: '全部添加' }).click();
+  await until(async () => (await refs.locator('.tag').allTextContents()).join() === '全文,部分内容', '显示读取状态');
+  check((await refs.locator('.ref .ellipsis').allTextContents()).join('|') === 'ABC-7 库存校验|下单设计', '显示真实标题');
+  await shot(panel, 'refs');
+  const m1 = await ask('REF 一', 1);
+  check(m1[3].role === 'user' && m1[3].content.includes('工单描述内容') && m1[3].content.includes('摘要第一条') && m1[3].content.includes('只是部分内容'), '资料位于 diff 之后并标明不完整');
+  // 粘贴全文
+  await refs.locator('summary').click();
+  await refs.getByRole('button', { name: '粘贴全文' }).click();
+  await panel.getByLabel('资料内容').fill('手动粘贴的全文');
+  await refs.locator('.card').getByRole('button', { name: '保存' }).click();
+  await until(async () => (await refs.locator('.tag').allTextContents()).join() === '全文,全文', '粘贴后为全文');
+  const m2 = await ask('REF 二', 2);
+  check(m2[3].content.includes('手动粘贴的全文') && !m2[3].content.includes('摘要第一条'), '使用粘贴的全文');
+  check(JSON.stringify(m1.slice(0, 3)) === JSON.stringify(m2.slice(0, 3)), '更换资料不影响 diff 前缀');
+  // MCP 修复后重读
+  pageFixed = true;
+  await refs.getByRole('button', { name: '重读' }).nth(1).click();
+  await until(async () => (await refs.locator('.tag').allTextContents()).join() === '全文,全文', '重读完成');
+  const m3 = await ask('REF 三', 3);
+  check(m3[3].content.includes('全文第二条：失败时拒绝下单'), 'MCP 修复后读到全文');
+  // 无法识别的输入；重开后保留；移除
+  await panel.getByLabel('添加参考资料').fill('随便写点');
+  await refs.getByRole('button', { name: '添加', exact: true }).click();
+  await panel.getByText('以上内容无法识别').waitFor();
+  await panel.reload();
+  await until(async () => (await refs.locator('.tag').allTextContents()).join() === '全文,全文', '重开后保留资料');
+  check(!(await panel.locator('.tips').count()), '已添加的不再推荐');
+  await panel.getByRole('button', { name: '需求对照' }).click();
+  await until(async () => (await panel.locator('.turn footer').count()) === 4, '需求对照完成');
+  await shot(panel, 'refs-chat');
+  await refs.locator('summary').click();
+  await panel.getByRole('button', { name: /^移除 ABC-7/ }).click();
+  const m4 = await ask('REF 四', 5);
+  check(!m4[3].content.includes('工单描述内容'), '移除后不再发送');
+  const stored = await b.sw.evaluate(async () => JSON.stringify(await chrome.storage.local.get(null)));
+  check(!stored.includes('失败时拒绝下单'), '自动读取的内容不写入磁盘');
+  check(!errors.length, `页面报错：${errors.join('；')}`);
+}
+
+/** 真实 Jira 与 Confluence：用用户提供的文档验证识别、推荐和读取。 */
+async function realRefs(b) {
+  const { panel } = await b.open('306');
+  await panel.locator('.composer, .settings').first().waitFor();
+  if (await panel.locator('.settings').count()) await importCfg(panel, JSON.parse(readFileSync('crc-config.local.json', 'utf8')));
+  await until(async () => (await panel.locator('.tips .line .ellipsis').allTextContents()).some((x) => x.includes('order-service design')), '按单号推荐到真实文档', 25_000);
+  await panel.getByRole('button', { name: '添加 DEMO-1234', exact: true }).click();
+  await panel.getByLabel('添加参考资料').fill(DOC_URL);
+  await panel.getByLabel('添加参考资料').press('Enter');
+  await until(async () => { const t = await panel.locator('.refs .tag').allTextContents(); return t.length === 2 && !t.includes('正在读取'); }, '真实资料读取完成', 30_000);
+  const tags = (await panel.locator('.refs .tag').allTextContents()).join();
+  mark(`真实资料状态（Jira 单, Confluence 文档）：${tags}`);
+  check(/^全文,(全文|部分内容)$/.test(tags), `真实资料应可读取：${tags}`);
+}
+
 async function realJira(b) {
   const { panel } = await b.open('304');
   await panel.locator('.composer, .settings').first().waitFor();
@@ -372,7 +441,7 @@ const results = [];
 const only = process.env.CRC_ONLY; // 只运行名称包含该文字的场景
 const job = async (name, fn) => { if (only && !name.includes(only)) return; try { await fn(); results.push(true); mark(`通过　${name}`); } catch (e) { results.push(false); mark(`失败　${name}：${e.message.split('\n').slice(0, 4).join(' ')}`); } };
 const real = existsSync('crc-config.local.json');
-const [b1, b2, b3, b4, b5] = await Promise.all([browser('p1'), browser('p2'), browser('p3'), real ? browser('p4') : null, real ? browser('p5') : null]);
+const [b1, b2, b3, b4, b5, b6, b7] = await Promise.all([browser('p1'), browser('p2'), browser('p3'), real ? browser('p4') : null, real ? browser('p5') : null, browser('p6'), real ? browser('p7') : null]);
 mark('浏览器已启动');
 { const { mr, panel } = await b1.open('200'); await importCfg(panel, MOCK); await panel.close(); await mr.close(); } // 四个场景共用配置，先导入一次
 try {
@@ -380,17 +449,18 @@ try {
     ...Object.entries(IIDS).map(([iid, s]) => job(`交互（${s}）`, () => interactions(b1, iid, s))),
     job('设置与分享', () => settings(b2)),
     job('MCP、SKILL 与导读', () => phase2(b3)),
-    ...(real ? [job('真实 LLM 提问', () => realLlm(b4)), job('真实 LLM 调用真实 Jira', () => realJira(b5))] : []),
+    job('参考资料', () => references(b6)),
+    ...(real ? [job('真实 LLM 提问', () => realLlm(b4)), job('真实 LLM 调用真实 Jira', () => realJira(b5)), job('真实参考资料', () => realRefs(b7))] : []),
   ]);
   await job('安全与缓存', async () => {
     check(!leaked, '不得请求外部图片地址');
     check(llmLog.every((x) => !x.raw.includes('secret')), '密钥不得进入请求正文');
-    const p = llmLog.filter((x) => x.body.model === 'm').map((x) => JSON.stringify(x.body.messages.slice(0, 2)));
+    const p = llmLog.filter((x) => x.body.model === 'm' && !x.raw.includes('ABC-7')).map((x) => JSON.stringify(x.body.messages.slice(0, 2)));
     check(new Set(p).size === 1, `固定前缀应逐字一致，实际 ${new Set(p).size} 种`);
     check(llmLog.some((x) => x.body.max_tokens === 1), '应发送预热请求');
   });
 } finally {
-  await Promise.all([b1, b2, b3, b4, b5].map((b) => b?.ctx.close()));
+  await Promise.all([b1, b2, b3, b4, b5, b6, b7].map((b) => b?.ctx.close()));
   server.closeAllConnections(); server.close();
   rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });
 }

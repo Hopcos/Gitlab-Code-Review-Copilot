@@ -2,7 +2,8 @@ import { useEffect, useLayoutEffect, useRef } from 'react';
 import { MAX_ROUNDS } from '../../lib/agent';
 import { TOOL_NAMES } from '../../lib/tools';
 import { Answer, answerText, CopyButton } from './Answer';
-import { Composer, GUIDE_PROMPT } from './Composer';
+import { Composer } from './Composer';
+import { Refs } from './Refs';
 import { store, type Session, type Turn } from './store';
 
 const fmt = (n: number) => (n >= 10_000 ? `${(n / 10_000).toFixed(1)} 万` : String(n));
@@ -12,7 +13,7 @@ function TurnView({ t, s, busy }: { t: Turn; s: Session; busy: boolean }) {
   const running = t.status === 'running';
   return (
     <article className="turn">
-      <div className="q"><span className="chip">{t.scopeLabel}</span>{t.skills?.map((x) => <span className="chip" key={x}>/{x}</span>)}{t.files?.map((x) => <span className="chip" key={x} title={x}>@{x.split('/').pop()}</span>)}{t.question === GUIDE_PROMPT ? '生成导读' : t.question}</div>
+      <div className="q"><span className="chip">{t.scopeLabel}</span>{t.skills?.map((x) => <span className="chip" key={x}>/{x}</span>)}{t.files?.map((x) => <span className="chip" key={x} title={x}>@{x.split('/').pop()}</span>)}{t.title ?? t.question}</div>
       {stale && <div className="note">该回答基于旧版本代码，可能已过期</div>}
       {t.notice && <div className="note">{t.notice}</div>}
       {t.tools.length > 0 && (
@@ -74,8 +75,9 @@ export function Chat() {
         {s.turns.length > 0 && <button className="ghost" onClick={() => store.clear()}>清空</button>}
       </div>
       {s.newSha && <div className="banner">MR 有新提交 <button disabled={s.loading || !!s.abort} onClick={() => void store.load(s)}>{s.loading ? '正在更新' : '更新'}</button></div>}
+      <Refs key={`refs:${s.key}`} s={s} />
       <div className="turns" ref={list} onScroll={(e) => { const x = e.currentTarget; stick.current = x.scrollHeight - x.scrollTop - x.clientHeight < 40; }}>
-        {!s.turns.length && <div className="hint">滚动 MR 页面，下方的提问范围会跟着变化。也可以在页面上选中代码，再点「问副驾驶」。<p><button className="primary" disabled={!store.llm} onClick={() => store.ask(GUIDE_PROMPT, { scope: 'mr', noJump: true })}>生成导读</button></p></div>}
+        {!s.turns.length && <div className="hint">滚动 MR 页面，下方的提问范围会跟着变化。也可以在页面上选中代码，再点「问副驾驶」。<p><button className="primary" disabled={!store.llm} onClick={() => store.guide()}>生成导读</button></p></div>}
         {s.turns.map((t) => <TurnView key={t.id} t={t} s={s} busy={!!s.abort} />)}
       </div>
       {s.canReturn && <button className="return" onClick={() => void store.back()}>返回刚才位置</button>}

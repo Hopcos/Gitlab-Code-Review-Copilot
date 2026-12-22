@@ -3,13 +3,8 @@ import type { SkillConfig } from '../../lib/config';
 import { SCOPE_NAMES, type Scope } from '../../lib/context';
 import { findMenu } from '../../lib/menu';
 import type { IndexedFile } from '../../lib/mr';
+import { COMPARE_PROMPT } from '../../lib/prompts';
 import { store, type Session } from './store';
-
-export const GUIDE_PROMPT = `为这个 MR 生成导读，帮助我高效审阅。包括：
-1. 改动意图：两三句话说明目的；如果能查到相关 Jira 单，对照需求说明是否有遗漏或超出范围的改动。
-2. 建议阅读顺序：按理解成本由低到高分组，每组写明先看哪里（附引用）和看什么。
-3. 需要重点看的地方：最多 5 处，附引用，说明为什么有风险。
-不要逐个文件复述改动。`;
 
 const QUICK: { name: string; q: string }[] = [
   { name: '解释这段', q: '解释这段改动做了什么、为什么这样改。' },
@@ -109,7 +104,8 @@ export function Composer({ s }: { s: Session }) {
       <div className="bar">
         <div className="quick">
           {QUICK.map((q) => <button key={q.name} disabled={busy} onClick={() => quick(q.q)}>{q.name}</button>)}
-          <button disabled={busy} title="说明改动意图、建议阅读顺序和重点" onClick={() => store.ask(GUIDE_PROMPT, { scope: 'mr', noJump: true })}>生成导读</button>
+          <button disabled={busy} title="说明改动意图、建议阅读顺序和重点" onClick={() => store.guide()}>生成导读</button>
+          {!!s.refs?.length && <button disabled={busy} title="逐条核对参考资料中的要求" onClick={() => store.ask(COMPARE_PROMPT, { scope: 'mr', noJump: true, title: '需求对照' })}>需求对照</button>}
         </div>
         {busy ? <button className="primary" onClick={() => store.stop()}>停止</button> : <button className="primary" disabled={!text.trim()} onClick={send}>发送</button>}
       </div>

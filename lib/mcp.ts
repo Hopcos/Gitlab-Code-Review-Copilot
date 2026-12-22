@@ -89,10 +89,17 @@ export class McpClient {
     }
     return out;
   }
-  async callTool(name: string, args: object, signal: AbortSignal): Promise<string> {
+  /** 原样返回文本，供程序解析。 */
+  async callRaw(name: string, args: object, signal: AbortSignal): Promise<{ isError: boolean; text: string }> {
     const r = await this.call('tools/call', { name, arguments: args }, AbortSignal.any([signal, AbortSignal.timeout(60_000)]));
-    const text = (r.content ?? []).map((c: any) => (c.type === 'text' ? compactJson(c.text) : c.type === 'resource' && c.resource?.text ? c.resource.text : `[${c.type} 内容未显示]`)).join('\n')
-      || (r.structuredContent ? compactJson(JSON.stringify(r.structuredContent)) : '（无内容）');
+    const text = (r.content ?? []).map((c: any) => (c.type === 'text' ? c.text : c.type === 'resource' && c.resource?.text ? c.resource.text : `[${c.type} 内容未显示]`)).join('\n')
+      || (r.structuredContent ? JSON.stringify(r.structuredContent) : '');
+    return { isError: !!r.isError, text };
+  }
+  /** 精简并截断后的结果，供 LLM 阅读。 */
+  async callTool(name: string, args: object, signal: AbortSignal): Promise<string> {
+    const r = await this.callRaw(name, args, signal);
+    const text = compactJson(r.text) || '（无内容）';
     const cut = text.length > 40_000 ? text.slice(0, 40_000) + '\n…（内容过长，已截断；可缩小查询范围或指定字段）' : text;
     return r.isError ? `错误：${cut}` : cut;
   }

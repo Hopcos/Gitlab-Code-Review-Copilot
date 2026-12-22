@@ -83,3 +83,11 @@ code, pre, .json { font-family: ui-monospace, Consolas, monospace; font-size: 12
 .tool { display: flex; gap: 8px; align-items: center; padding: 2px 0; color: var(--text); }
 .tool .ellipsis { flex: 1; min-width: 0; } .tool em { color: var(--err); font-style: normal; } .tool select { padding: 1px 4px; }
 .pair { display: flex; gap: 4px; margin: 4px 0; } .pair input { min-width: 0; flex: 1; }
+.refs { padding: 6px 12px; border-bottom: 1px solid var(--line); flex: none; max-height: 45vh; overflow-y: auto; }
+.refs p { margin: 4px 0; } .refs > summary { font-weight: 600; } .refs > summary .dim { font-weight: 400; }
+.line { display: flex; gap: 6px; align-items: center; margin: 3px 0; } .line > .ellipsis { flex: 1; min-width: 0; } .line > input { flex: 1; min-width: 0; }
+.line > button, .tag { flex: none; } .refs a { color: var(--accent); }
+.tag { font-size: 11px; color: var(--dim); } .tag.partial, .tag.error { color: var(--err); }
+.link { border: 0; background: none; padding: 0; color: var(--accent); text-decoration: underline; font-size: 12px; }
+.tips { margin: 6px 0; padding-left: 8px; border-left: 2px solid var(--line); }
+.refs .card input, .refs .card textarea { width: 100%; margin-bottom: 6px; }

@@ -12,6 +12,8 @@ import { runTool, TOOLS } from '../lib/tools';
 import { bindTools, compactJson, McpClient, setToolMode, toolKind, toolMode, type McpServerState } from '../lib/mcp';
 import { autoSkills, globMatch } from '../lib/skills';
 import { attachText, issueKeys } from '../lib/context';
+import { adfToText, htmlToText } from '../lib/richtext';
+import { issueToText, linksIn, pageToText, parseRefs, readRef, refMessages, suggestPages } from '../lib/refs';
 import { findMenu } from '../lib/menu';
 import { createFetcher } from '../lib/net';
 
@@ -254,5 +256,69 @@ describe('SKILL 与输入菜单', () => {
     expect(issueKeys({ ...ix, title: 'ORDER-12 用 UTF-8', source: 'feature/ABC-3-x' })).toEqual(['ORDER-12', 'ABC-3']);
     expect(attachText([ix.files[0]!], true)).not.toContain('| c');
     expect(attachText([ix.files[0]!, ix.files[3]!], false)).toMatch(/\+11\| c[\s\S]*big\.ts（无可用 diff/);
+  });
+});
+
+describe('参考资料', () => {
+  const PAGE = 'https://x.atlassian.net/wiki/spaces/DEMO/pages/1234567890/DEMO-1234+order-service+%E6%96%87%E6%A1%A3';
+  const doc = (...content: object[]) => ({ type: 'doc', version: 1, content });
+  const p = (text: string) => ({ type: 'paragraph', content: [{ type: 'text', text }] });
+  const T = (name: string, arg: string) => ({ name, inputSchema: { type: 'object', properties: { [arg]: { type: 'string' }, limit: {}, includeBody: {} }, required: [arg] } });
+  const server = (call: (n: string, a: any) => { isError: boolean; text: string }, tools = [T('jira_get_issue', 'issueKey'), T('jira_get_issue_links', 'issueKey'), T('confluence_get_page', 'pageIdOrUrl'), T('confluence_search', 'cql')]): McpServerState[] =>
+    [{ config: { id: 'j', url: 'http://h' }, status: 'ok', tools, client: { callRaw: async (n: string, a: any) => call(n, a) } as never }];
+  const sig = new AbortController().signal;
+
+  it('识别链接与单号', () => {
+    const r = parseRefs(`${PAGE}，demo-1234 https://x.atlassian.net/browse/ABC-1?x=1 https://x.atlassian.net/jira/boards/1?selectedIssue=ABC-2 https://evil.com/a 你好 ABC-1`);
+    expect(r.items.map((x) => [x.kind, x.id, x.title])).toEqual([['page', '1234567890', 'DEMO-1234 order-service 文档'], ['jira', 'DEMO-1234', 'DEMO-1234'], ['jira', 'ABC-1', 'ABC-1'], ['jira', 'ABC-2', 'ABC-2']]);
+    expect(r.unknown).toEqual(['https://evil.com/a', '你好']);
+    expect(parseRefs('javascript:alert(1)').items).toEqual([]);
+    expect(linksIn(`见 [文档](${PAGE}) 和 https://a.com`).map((x) => x.id)).toEqual(['1234567890']);
+  });
+  it('ADF 转文本', () => {
+    const li = (...c: object[]) => ({ type: 'listItem', content: c });
+    expect(adfToText(doc({ type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: '标题' }] }, { type: 'bulletList', content: [li(p('a'), { type: 'bulletList', content: [li(p('b'))] })] },
+      { type: 'table', content: [{ type: 'tableRow', content: [{ type: 'tableCell', content: [p('x'), p('y')] }, { type: 'tableCell', content: [p('z')] }] }] }))).toBe('## 标题\n- a\n  - b\n\n| x y | z |');
+  });
+  it('Confluence 存储格式转文本', () => {
+    const t = htmlToText('<h2>规则</h2><p>金额 &gt;= 10&nbsp;元 <a href="https://a.b/c">链接</a></p><ul><li>一</li><li>二</li></ul><table><tbody><tr><th><p>列1</p></th><th>列2</th></tr><tr><td><p>a</p><p>b</p></td><td>c</td></tr></tbody></table><ac:structured-macro ac:name="code"><ac:parameter ac:name="language">cs</ac:parameter><ac:plain-text-body><![CDATA[if (a < b && c > d) {\n  x();\n}]]></ac:plain-text-body></ac:structured-macro><script>evil()</script>');
+    expect(t).toContain('## 规则');
+    expect(t).toContain('金额 >= 10 元 链接（https://a.b/c）');
+    expect(t).toMatch(/- 一\n- 二/);
+    expect(t).toMatch(/\| 列1 \| 列2 \|\n\| a b \| c \|/);
+    expect(t).toContain('if (a < b && c > d) {\n  x();\n}');
+    expect(t).not.toMatch(/evil|language|<\/?t/);
+  });
+  it('Jira 单只提取有用字段', () => {
+    const r = issueToText({ issue: { key: 'A-1', names: { customfield_1: '验收标准' }, fields: { summary: '标题', status: { name: '进行中' }, description: doc(p('做这个')), customfield_1: doc(p('必须幂等')), customfield_2: { id: 3 }, comment: { comments: [{ author: { displayName: 'X' }, created: '2026-01-02T', body: doc(p('改为 B')) }] }, issuelinks: [{ type: { outward: '阻塞' }, outwardIssue: { key: 'A-2', fields: { summary: 's' } } }] } } })!;
+    expect(r.title).toBe('A-1 标题');
+    for (const x of ['做这个', '## 验收标准\n必须幂等', '【X 2026-01-02】改为 B', '阻塞 A-2 s']) expect(r.text).toContain(x);
+    expect(r.text).not.toContain('customfield');
+  });
+  it('兼容多种页面返回格式', () => {
+    const html = '<p>正文内容</p>';
+    for (const s of [JSON.stringify({ page: { id: '1', title: 'T', body: { storage: { value: html } } } }), JSON.stringify({ title: 'T', content: html }), JSON.stringify({ title: 'T', body: { atlas_doc_format: { value: JSON.stringify(doc(p('正文内容'))) } } }), JSON.stringify({ title: 'T', body: doc(p('正文内容')) })]) expect(pageToText(s), s).toEqual({ title: 'T', text: '正文内容' });
+    expect(pageToText('# 直接是 Markdown').text).toBe('# 直接是 Markdown');
+  });
+  it('读不到全文时退回搜索摘要，并标明不完整', async () => {
+    const calls: any[] = [];
+    const s = server((n, a) => { calls.push([n, a]); return n === 'confluence_get_page' ? { isError: true, text: 'Jira API Error [410]: gone' } : { isError: false, text: JSON.stringify({ search: { results: [{ id: '7', title: '文档', excerpt: '开头' }] } }) }; });
+    const r = await readRef(s, { kind: 'page', id: '7', title: 'x' }, sig);
+    expect(r).toMatchObject({ status: 'partial', content: '开头', title: '文档' });
+    expect(r.note).toContain('410');
+    expect(calls).toEqual([['confluence_get_page', { pageIdOrUrl: '7' }], ['confluence_search', { cql: 'id = 7', limit: 5, includeBody: true }]]);
+    expect(refMessages([r])[0]!.content).toContain('不能据此断定');
+  });
+  it('粘贴的全文优先，且不调用 MCP；没有 MCP 时给出原因', async () => {
+    const none = server(() => { throw new Error('不应调用'); });
+    expect(await readRef(none, { kind: 'page', id: '7', title: 'x', text: '全文' }, sig)).toMatchObject({ status: 'full', content: '全文' });
+    const e = await readRef([], { kind: 'jira', id: 'A-1', title: 'A-1' }, sig);
+    expect(e).toMatchObject({ status: 'error', content: '' });
+    expect(refMessages([e])[0]!.content).toContain('未能读取');
+    expect(refMessages([])).toEqual([]);
+  });
+  it('按单号推荐页面', async () => {
+    const s = server((_, a) => ({ isError: false, text: JSON.stringify({ search: { results: [{ id: '9', title: a.cql }] } }) }));
+    expect(await suggestPages(s, ['AB-1', '" OR 1'], sig)).toEqual([{ kind: 'page', id: '9', title: 'type = page AND title ~ "AB-1"' }]);
   });
 });
