@@ -301,6 +301,14 @@ describe('参考资料', () => {
     for (const s of [JSON.stringify({ page: { id: '1', title: 'T', body: { storage: { value: html } } } }), JSON.stringify({ title: 'T', content: html }), JSON.stringify({ title: 'T', body: { atlas_doc_format: { value: JSON.stringify(doc(p('正文内容'))) } } }), JSON.stringify({ title: 'T', body: doc(p('正文内容')) })]) expect(pageToText(s), s).toEqual({ title: 'T', text: '正文内容' });
     expect(pageToText('# 直接是 Markdown').text).toBe('# 直接是 Markdown');
   });
+  it('body_text 按纯文本读取；被服务端截断时标为部分内容', async () => {
+    const get = (body_text: string) => readRef(server(() => ({ isError: false, text: JSON.stringify({ page: { id: '7', title: '文档', body_text, body_html: '' } }) })), { kind: 'page', id: '7', title: 'x' }, sig);
+    expect(await get('参数 <id> 与 <reason>')).toMatchObject({ status: 'full', title: '文档', content: '参数 <id> 与 <reason>' });
+    const r = await get('开头\n[… truncated at 60000 chars]');
+    expect(r.status).toBe('partial');
+    expect(r.note).toContain('60000 字处');
+    expect(refMessages([r])[0]!.content).toContain('只是部分内容');
+  });
   it('读不到全文时退回搜索摘要，并标明不完整', async () => {
     const calls: any[] = [];
     const s = server((n, a) => { calls.push([n, a]); return n === 'confluence_get_page' ? { isError: true, text: 'Jira API Error [410]: gone' } : { isError: false, text: JSON.stringify({ search: { results: [{ id: '7', title: '文档', excerpt: '开头' }] } }) }; });

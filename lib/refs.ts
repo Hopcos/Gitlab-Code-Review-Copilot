@@ -96,9 +96,15 @@ export function issueToText(raw: any): { title: string; text: string } | null {
 }
 
 /** 页面返回格式因 MCP 实现而异：取正文字段中最长的一段文字。 */
-export function pageToText(s: string): { title?: string; text: string } {
+export function pageToText(s: string): { title?: string; text: string; cutAt?: number } {
   const j = parse(s);
   if (!j || typeof j !== 'object') return { text: rich(s) };
+  // body_text 已是纯文本，不能再按 HTML 处理，否则 <id> 这类占位写法会被删掉
+  const page = j.page ?? j;
+  if (typeof page.body_text === 'string' && page.body_text.trim()) {
+    const text = page.body_text.trim(), cut = text.match(/\[(?:…|\.\.\.)\s*truncated at (\d+) chars\]$/);
+    return { title: typeof page.title === 'string' ? page.title : undefined, text, ...(cut && { cutAt: Number(cut[1]) }) };
+  }
   let best = '', title: string | undefined;
   const walk = (v: any, key: string, inBody: boolean, depth: number) => {
     if (v == null || depth > 8) return;
@@ -147,7 +153,7 @@ export async function readRef(servers: McpServerState[], r: RefItem, signal: Abo
       try {
         const res = await f.server.client.callRaw(f.tool.name, { [argName(f.tool, 'pageIdOrUrl', 'pageId', 'page_id', 'id')]: r.id }, signal);
         const v = res.isError ? null : pageToText(res.text);
-        if (v?.text) return done('full', v.text, undefined, v.title ?? r.title);
+        if (v?.text) return done(v.cutAt ? 'partial' : 'full', v.text, v.cutAt ? `正文在 ${v.cutAt} 字处被 MCP 服务截断` : undefined, v.title ?? r.title);
         why = res.isError ? `读取失败：${brief(res.text)}` : '页面没有文字内容';
       } catch (e) { why = `读取失败：${brief(e instanceof Error ? e.message : String(e))}`; }
     }
