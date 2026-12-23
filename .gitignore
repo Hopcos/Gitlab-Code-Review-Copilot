@@ -13,6 +13,7 @@ release/
 .env.*
 !.env.example
 *.local.json
+*.local.txt
 *.secret.json
 crc-config*.json
 

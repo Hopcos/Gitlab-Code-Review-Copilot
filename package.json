@@ -9,7 +9,9 @@
     "build": "wxt build",
     "typecheck": "wxt prepare && tsc --noEmit",
     "test": "vitest run",
-    "test:e2e": "npm run build && node e2e/run.mjs",
+    "test:e2e": "wxt build --mode test && node e2e/run.mjs",
+    "guard": "node scripts/guard.mjs all",
+    "guard:install": "git config core.hooksPath .githooks",
     "release": "node scripts/release.mjs",
     "release:key": "node scripts/release.mjs key"
   },

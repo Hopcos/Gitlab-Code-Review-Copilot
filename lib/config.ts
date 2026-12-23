@@ -16,8 +16,10 @@ export interface Config {
 }
 
 export const LLM_DEFAULTS = { contextWindow: 1_048_576, maxOutputTokens: 393_216, fullDiffTokens: 200_000 };
+declare const __GITLAB_URL__: string; // 构建时写入，见 wxt.config.ts
+const GITLAB_URL = typeof __GITLAB_URL__ === 'string' ? __GITLAB_URL__ : 'https://gitlab.example.com';
 export const DEFAULT_CONFIG: Config = {
-  version: 1, gitlab: { baseUrl: 'https://gitlab.example.com' }, activeLlm: '', llms: [], mcpServers: [],
+  version: 1, gitlab: { baseUrl: GITLAB_URL }, activeLlm: '', llms: [], mcpServers: [],
   prompts: { system: '', language: 'zh-CN' }, skills: [], ui: { autoJump: true, prewarm: true, reviewFirst: false },
 };
 

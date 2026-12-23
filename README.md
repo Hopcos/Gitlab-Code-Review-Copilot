@@ -39,7 +39,7 @@
 
 ### 第 1 步：获取插件文件
 
-**自行构建**，在项目根目录执行：
+**自行构建**，在项目根目录复制 `site.example.json` 为 `site.local.json`，填写[站点地址](#站点地址)，然后执行：
 
 ```bash
 npm ci
@@ -76,17 +76,19 @@ npm run build
 
 旧插件中的疑点、进度和参考资料不会迁移。
 
-### 用于其他 GitLab 地址
+### 站点地址
 
-GitLab 域名在构建时写入插件，更换时需修改以下位置并重新构建：
+GitLab 域名在构建时写入插件。真实地址放在 `site.local.json`，该文件已被 Git 忽略。更换地址后需重新构建。
 
-| 文件 | 修改内容 |
+| 字段 | 说明 |
 |---|---|
-| `wxt.config.ts` | `host_permissions` 中的 GitLab 地址；内部 LLM 和 MCP 地址也在这里，可一并替换或删除 |
-| `entrypoints/gitlab.content.ts` | `matches` |
-| `lib/config.ts` | `DEFAULT_CONFIG` 中的 `gitlab.baseUrl` |
+| `gitlabUrl` | GitLab 地址，目前仅支持部署在域名根路径下的 GitLab |
+| `serviceUrls` | LLM、MCP 等服务地址，预先声明可免去首次使用的授权弹窗，可留空 |
+| `test` | 真实的单号、文档地址和标题，仅供端到端测试使用，可留空 |
 
-如果已有配置，还要把其中的 `gitlab.baseUrl` 改成新地址。目前仅支持部署在域名根路径下的 GitLab。
+已有配置的用户，还要把配置中的 `gitlab.baseUrl` 改成新地址。
+
+**构建结果和安装包中包含这些地址**，请只在内部分发，不要上传到公开仓库或 GitHub Releases。
 
 ## 首次配置
 
@@ -395,6 +397,27 @@ npx playwright install chromium
 | `tests`、`e2e` | 单元测试与端到端测试 |
 | `docs/SOLUTION.md` | 方案设计与实现说明 |
 | `docs/RELEASE.md` | 打包签名、统一下发与升级 |
+
+### 防止泄露公司信息
+
+提交前请启用扫描，只需执行一次：
+
+```bash
+npm run guard:install
+```
+
+然后在根目录创建 `sensitive.local.txt`，每行写一个不允许出现的正则表达式，例如公司名、内部域名和单号前缀。该文件不会提交。
+
+之后每次提交和推送都会检查文件、提交信息和作者邮箱，发现以下内容就拒绝：
+
+- 清单中的敏感词
+- `site.local.json` 和 `crc-config.local.json` 中的地址与密钥
+- 内网 IP 和常见格式的密钥
+- 不是 GitHub 隐私邮箱的作者邮箱
+
+运行 `npm run guard` 可检查全部历史。使用 `--no-verify` 或在 GitHub 网页上编辑会绕过检查，请避免。
+
+测试数据、示例和文档一律使用虚构内容。
 
 ## 许可
 

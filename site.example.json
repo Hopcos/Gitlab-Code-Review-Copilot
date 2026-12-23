@@ -1,0 +1,5 @@
+{
+  "gitlabUrl": "https://gitlab.example.com",
+  "serviceUrls": ["https://llm.example.com", "https://mcp.example.com"],
+  "test": { "issueKey": "", "docUrl": "", "docTitle": "" }
+}

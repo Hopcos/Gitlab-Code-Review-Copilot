@@ -6,6 +6,7 @@ import { createHash, generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { hasLocalSite } from './site.mjs';
 import { compareVersions, extensionId, packCrx, updateXml, verifyCrx, zip } from './crx.mjs';
 
 const root = resolve(import.meta.dirname, '..');
@@ -34,6 +35,7 @@ const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 if (!/^\d+(\.\d+){1,3}$/.test(version)) fail(`版本号须为纯数字：${version}`);
 
 if (execFileSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' }).trim()) fail('有未提交的改动，请先提交，确保安装包能对应到代码版本');
+if (!hasLocalSite()) fail('缺少 site.local.json，无法确定要用于哪个 GitLab');
 const commit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
 const releases = join(root, 'release'), out = join(releases, version);
 for (const v of existsSync(releases) ? readdirSync(releases) : []) {
@@ -51,7 +53,9 @@ const run = (name, script, env) => new Promise((ok, no) => {
 });
 const bin = (p) => join(root, 'node_modules', p);
 try {
-  await run('构建', [bin('wxt/bin/wxt.mjs'), 'build']); // 同时生成类型检查所需的文件
+  // 依次构建：两者共用类型检查所需的 .wxt 目录
+  await run('构建', [bin('wxt/bin/wxt.mjs'), 'build']);
+  await run('构建测试版', [bin('wxt/bin/wxt.mjs'), 'build', '--mode', 'test']);
   await Promise.all([
     run('类型检查', [bin('typescript/bin/tsc'), '--noEmit']),
     run('单元测试', [bin('vitest/vitest.mjs'), 'run']),

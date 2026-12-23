@@ -1,6 +1,7 @@
 // 端到端测试：模拟 GitLab + 真实 Chromium。
 //  - 交互测试使用模拟 LLM，四种页面模式并行；
-//  - 若存在 crc-config.local.json，另起浏览器用真实内网 LLM 走一遍完整提问。
+//  - 若存在 crc-config.local.json，另起浏览器用真实 LLM 走一遍完整提问；
+//  - site.local.json 中填写了 test 时，再用真实的单号和文档验证参考资料。
 // 模拟页面依据 GitLab 19.5 源码编写，不能替代在真实 GitLab 上的验证。
 // 设置 CRC_SHOTS=目录 可保存侧边栏截图。
 import { createServer } from 'node:https';
@@ -10,6 +11,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { chromium } from 'playwright';
+import { siteFor } from '../scripts/site.mjs';
 
 const t0 = performance.now();
 const mark = (s) => console.log(`[${((performance.now() - t0) / 1000).toFixed(1)}s] ${s}`);
@@ -123,6 +125,7 @@ async function mockLlm(req, res) {
 }
 const mcpLog = [];
 let pageFixed = false; // 模拟 MCP 修复读取页面的接口
+const REAL = siteFor('test').test; // 真实单号和文档只存在于本机配置
 const DOC_URL = 'https://example.atlassian.net/wiki/spaces/DEMO/pages/1234567890/DEMO-1234+order-service+design';
 async function mockMcp(req, res) {
   let raw = '';
@@ -168,12 +171,12 @@ const server = createServer({ key: readFileSync(join(tmp, 'k.pem')), cert: readF
   if (u.pathname.endsWith('/308/diffs')) return list([BUGGY]);
   if (u.pathname.endsWith('/diffs')) return list(v2 ? files.map((f, i) => (i === 30 ? { ...f, diff: f.diff.replace('+5,42', '+5,43').replace('legacy();\n+', 'legacy();\n+  const inserted = 1;\n+') } : f)) : files);
   if (/\/(discussions|commits|pipelines|versions)$/.test(u.pathname)) return list([{}]);
-  if (/\/demo%2Forder-service\/merge_requests\/\d+$/.test(u.pathname)) return json({ title: /30[56]$/.test(u.pathname) ? `${u.pathname.endsWith('5') ? 'ABC-7' : 'DEMO-1234'} 下单前校验库存` : '下单时支持批量计算', description: u.pathname.endsWith('305') ? `设计见 ${DOC_URL.replace(/[^/]+$/, 'Order+design')}` : '示例', source_branch: 'feat', target_branch: 'main', project_id: 7, diff_refs: { head_sha: v2 ? 'sha2' : head, base_sha: 'base', start_sha: 'start' } });
+  if (/\/demo%2Forder-service\/merge_requests\/\d+$/.test(u.pathname)) return json({ title: /30[56]$/.test(u.pathname) ? `${u.pathname.endsWith('5') ? 'ABC-7' : REAL.issueKey} 下单前校验库存` : '下单时支持批量计算', description: u.pathname.endsWith('305') ? `设计见 ${DOC_URL.replace(/[^/]+$/, 'Order+design')}` : '示例', source_branch: 'feat', target_branch: 'main', project_id: 7, diff_refs: { head_sha: v2 ? 'sha2' : head, base_sha: 'base', start_sha: 'start' } });
   res.writeHead(404); res.end('{}');
 });
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 
-const ext = resolve('.output/chrome-mv3');
+const ext = resolve('.output/chrome-mv3-test');
 const URLS = (iid) => `https://gitlab.example.com/demo/order-service/-/merge_requests/${iid}/diffs`;
 const MOCK_KEY = 'sk-mock-secret';
 const MOCK = { version: 1, activeLlm: 'mock', llms: [{ id: 'mock', name: '模拟', baseUrl: 'https://gitlab.example.com/mock-llm/v1', model: 'm', apiKey: MOCK_KEY }], mcpServers: [{ id: 'jira', url: 'https://gitlab.example.com/mcp', headers: { Authorization: 'Bearer mcp-mock-secret' } }] };
@@ -207,6 +210,8 @@ async function browser(name) {
   };
   return { ctx, sw, open };
 }
+/** 本机的真实 LLM 与 MCP 配置；GitLab 仍用模拟地址。 */
+const realConfig = () => ({ ...JSON.parse(readFileSync('crc-config.local.json', 'utf8')), gitlab: { baseUrl: 'https://gitlab.example.com' } });
 const importCfg = async (panel, cfg) => { await panel.getByLabel('配置 JSON').first().fill(JSON.stringify(cfg)); await panel.getByRole('button', { name: '导入', exact: true }).click(); await panel.locator('.composer').waitFor(); };
 const shot = (panel, name) => process.env.CRC_SHOTS && panel.screenshot({ path: join(process.env.CRC_SHOTS, `${name}.png`) });
 const rowTop = (mr, i, n) => mr.evaluate(([h, n]) => { const f = document.getElementById(h); const e = f?.querySelector(`[data-position="new"] [data-line-number="${n}"]`)?.closest('tr') ?? document.querySelector(`[id^="${h}_"][id$="_${n}"]`); return e?.checkVisibility() ? Math.round(e.getBoundingClientRect().top) : null; }, [sha(F(i)), n]);
@@ -442,10 +447,10 @@ async function references(b) {
 async function realRefs(b) {
   const { panel } = await b.open('306');
   await panel.locator('.composer, .settings').first().waitFor();
-  if (await panel.locator('.settings').count()) await importCfg(panel, JSON.parse(readFileSync('crc-config.local.json', 'utf8')));
-  await until(async () => (await panel.locator('.tips .line .ellipsis').allTextContents()).some((x) => x.includes('order-service design')), '按单号推荐到真实文档', 25_000);
-  await panel.getByRole('button', { name: '添加 DEMO-1234', exact: true }).click();
-  await panel.getByLabel('添加参考资料').fill(DOC_URL);
+  if (await panel.locator('.settings').count()) await importCfg(panel, realConfig());
+  await until(async () => (await panel.locator('.tips .line .ellipsis').allTextContents()).some((x) => x.includes(REAL.docTitle)), '按单号推荐到真实文档', 25_000);
+  await panel.getByRole('button', { name: `添加 ${REAL.issueKey}`, exact: true }).click();
+  await panel.getByLabel('添加参考资料').fill(REAL.docUrl);
   await panel.getByLabel('添加参考资料').press('Enter');
   await until(async () => { const t = await panel.locator('.refs .tag').allTextContents(); return t.length === 2 && !t.includes('正在读取'); }, '真实资料读取完成', 30_000);
   const tags = (await panel.locator('.refs .tag').allTextContents()).join();
@@ -561,7 +566,7 @@ async function review(b) {
 async function realJira(b) {
   const { panel } = await b.open('304');
   await panel.locator('.composer, .settings').first().waitFor();
-  if (await panel.locator('.settings').count()) await importCfg(panel, JSON.parse(readFileSync('crc-config.local.json', 'utf8')));
+  if (await panel.locator('.settings').count()) await importCfg(panel, realConfig());
   await panel.getByLabel('问题').fill('用 Jira 工具确认当前连接是否可用：查询当前登录用户即可，只回答“可用”或“不可用”，不要写出用户信息。');
   await panel.getByRole('button', { name: '发送' }).click();
   await until(async () => (await panel.locator('.turn footer').count()) === 1, '真实 Jira 作答', 60_000);
@@ -572,7 +577,7 @@ async function realJira(b) {
 /** 真实 LLM 能否把明显缺陷记入疑点清单，并在先人后 AI 模式下不在正文透露。 */
 async function realFindings(b) {
   const { panel } = await b.open('308');
-  const cfg = JSON.parse(readFileSync('crc-config.local.json', 'utf8'));
+  const cfg = realConfig();
   await importCfg(panel, { ...cfg, ui: { ...cfg.ui, reviewFirst: true } });
   await panel.getByRole('tab', { name: '疑点' }).click();
   await panel.getByRole('button', { name: '检查整个 MR' }).click();
@@ -592,7 +597,7 @@ async function realFindings(b) {
 
 async function realLlm(b) {
   const { mr, panel } = await b.open('302');
-  await importCfg(panel, JSON.parse(readFileSync('crc-config.local.json', 'utf8')));
+  await importCfg(panel, realConfig());
   await panel.getByLabel('问题').fill('computeSomething(3007) 在哪一行被调用？这个 MR 里 computeSomething 的定义在哪？');
   await panel.getByRole('button', { name: '发送' }).click();
   await until(async () => (await panel.locator('.turn footer').count()) === 1, '真实 LLM 作答', 90_000);
@@ -618,7 +623,7 @@ try {
     job('设置与分享', () => settings(b2)),
     job('MCP、SKILL 与导读', () => phase2(b3)),
     job('参考资料', () => references(b6)),
-    ...(real ? [job('真实 LLM 提问', () => realLlm(b4)), job('真实 LLM 记录疑点', () => realFindings(b9)), job('真实 LLM 调用真实 Jira', () => realJira(b5)), job('真实参考资料', () => realRefs(b7))] : []),
+    ...(real ? [job('真实 LLM 提问', () => realLlm(b4)), job('真实 LLM 记录疑点', () => realFindings(b9)), job('真实 LLM 调用真实 Jira', () => realJira(b5)), ...(REAL.issueKey && REAL.docUrl && REAL.docTitle ? [job('真实参考资料', () => realRefs(b7))] : [])] : []),
   ]);
   await job('安全与缓存', async () => {
     check(!leaked, '不得请求外部图片地址');

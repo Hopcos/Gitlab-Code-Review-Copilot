@@ -14,7 +14,7 @@ async function post(path: string, body: object): Promise<PostResult> {
 }
 
 export default defineContentScript({
-  matches: ['https://gitlab.example.com/*'],
+  matches: ['https://gitlab.example.com/*'], // 构建时替换为真实地址，见 wxt.config.ts
   main() {
     const w = window as unknown as { __crc?: () => boolean };
     if (w.__crc?.()) return; // 已有存活的实例（插件更新后旧实例会失效，允许重新注入）
