@@ -48,6 +48,7 @@ class Store {
   pinned: Loc | null = null;
   mcp: McpServerState[] = [];
   tab: Tab = 'chat';
+  update = ''; // 已下载、等待生效的新版本
   private writer = crypto.randomUUID(); // 区分审阅记录是否由本窗口写入
   toast = '';
   focusTick = 0;
@@ -88,9 +89,19 @@ class Store {
       if (!c.config?.newValue) return;
       try { this.config = parseConfig(c.config.newValue as string); this.syncMcp(); this.emit(); } catch { /* 忽略 */ }
     });
+    // 侧边栏打开时更新不会自动生效，由用户决定时机；不处理则在关闭侧边栏后生效
+    chrome.runtime.onUpdateAvailable.addListener((d) => { this.update = d.version; this.emit(); });
     setInterval(() => void this.checkNewCommits(), 60_000);
     await this.syncTab();
     this.emit();
+  }
+
+  /** 仅由服务器统一安装的版本带有升级地址。 */
+  async checkUpdate(): Promise<string> {
+    const r = await chrome.runtime.requestUpdateCheck();
+    if (r.status === 'update_available') { this.update = r.version ?? this.update; this.emit(); return '发现新版本，下载完成后会在顶部提示'; }
+    // 连不上升级服务器时 Chrome 同样返回 no_update，不能断言已是最新
+    return r.status === 'throttled' ? '检查过于频繁，请稍后再试' : '没有发现新版本';
   }
 
   private syncSeq = 0;

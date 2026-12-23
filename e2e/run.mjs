@@ -301,6 +301,13 @@ async function settings(b) {
   await panel.getByRole('radio', { name: '备用' }).check();
   const stored = JSON.parse(await b.sw.evaluate(async () => (await chrome.storage.local.get('config')).config));
   check(stored.activeLlm === '备用' && stored.llms.length === 2, '同一时间只启用一个 LLM');
+  // 升级提示：无法在此真实升级，用事件模拟；稍后可关闭
+  await panel.getByText('手动安装，不会自动更新').waitFor();
+  await panel.evaluate(() => chrome.runtime.onUpdateAvailable.dispatch({ version: '9.9.9' }));
+  await panel.getByText('新版本 9.9.9 已就绪').waitFor();
+  await shot(panel, 'update');
+  await panel.getByRole('button', { name: '稍后' }).click();
+  check(!(await panel.getByText('新版本 9.9.9').count()), '稍后更新后提示消失');
   await panel.getByRole('button', { name: '返回' }).click();
   await panel.getByLabel('问题').fill('你好');
   await panel.getByLabel('问题').press('Enter');
@@ -600,7 +607,7 @@ async function realLlm(b) {
 const results = [];
 const only = process.env.CRC_ONLY; // 只运行名称包含该文字的场景
 const job = async (name, fn) => { if (only && !name.includes(only)) return; try { await fn(); results.push(true); mark(`通过　${name}`); } catch (e) { results.push(false); mark(`失败　${name}：${e.message.split('\n').slice(0, 4).join(' ')}`); } };
-const real = existsSync('crc-config.local.json');
+const real = existsSync('crc-config.local.json') && process.env.CRC_REAL !== '0'; // 打包时只跑模拟场景，不受外部服务影响
 const [b1, b2, b3, b4, b5, b6, b7, b8, b9] = await Promise.all([browser('p1'), browser('p2'), browser('p3'), real ? browser('p4') : null, real ? browser('p5') : null, browser('p6'), real ? browser('p7') : null, browser('p8'), real ? browser('p9') : null]);
 mark('浏览器已启动');
 { const { mr, panel } = await b1.open('200'); await importCfg(panel, MOCK); await panel.close(); await mr.close(); } // 四个场景共用配置，先导入一次

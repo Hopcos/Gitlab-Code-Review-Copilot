@@ -23,6 +23,12 @@ export function App() {
         )}
         {!needSetup && <button className="ghost" aria-pressed={showSettings} onClick={() => setSettings(!settings)}>{showSettings ? '返回' : '设置'}</button>}
       </header>
+      {store.update && (
+        <div className="banner">新版本 {store.update} 已就绪，更新会关闭侧边栏并清空对话
+          <button disabled={!!s?.abort} onClick={() => chrome.runtime.reload()}>立即更新</button>
+          <button className="ghost" onClick={() => { store.update = ''; store.emit(); }}>稍后</button>
+        </div>
+      )}
       {showSettings ? <Settings first={needSetup} /> : <Chat />}
       {store.toast && <div className="toast" role="status">{store.toast}</div>}
     </div>

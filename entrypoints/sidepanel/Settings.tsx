@@ -44,6 +44,19 @@ function Stats() {
   return <p className="dim small">疑点统计（仅本机）：确认 {n.confirmed}，误报 {n.false}，待跟进 {n.todo}，待判断 {n.open}{judged > 0 && `；误报率 ${Math.round((n.false! / judged) * 100)}%`}</p>;
 }
 
+function Version() {
+  const [msg, setMsg] = useState('');
+  const m = chrome.runtime.getManifest();
+  return (
+    <section>
+      <h2>版本</h2>
+      <div className="row"><span>{m.version}</span>
+        {m.update_url ? <button onClick={() => { setMsg('正在检查'); store.checkUpdate().then(setMsg, (e) => setMsg(errText(e))); }}>检查更新</button> : <span className="dim small">手动安装，不会自动更新</span>}
+        {msg && <small role="status">{msg}</small>}</div>
+    </section>
+  );
+}
+
 function Share() {
   const copy = async (c: Config, msg: string) => { await navigator.clipboard.writeText(JSON.stringify(c, null, 2)); store.say(msg); };
   return (
@@ -135,6 +148,7 @@ export function Settings({ first }: { first: boolean }) {
         <Share />
         <Import first={false} />
         <JsonEditor />
+        <Version />
       </>}
     </div>
   );

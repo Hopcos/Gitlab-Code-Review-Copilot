@@ -3,6 +3,7 @@ node_modules/
 .output/
 .wxt/
 dist/
+release/
 *.zip
 *.crx
 *.pem
