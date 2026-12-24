@@ -18,11 +18,13 @@ export default defineConfig({
     const site = siteFor(mode);
     return {
       name: 'Code Review Copilot',
-      description: '在 GitLab Merge Request 旁以对话方式辅助人工 Code Review',
+      description: '在 GitLab Merge Request 旁辅助人工 Code Review，也可在其他网页上对话',
       minimum_chrome_version: '123',
-      permissions: ['sidePanel', 'storage', 'scripting'],
+      // tabs 只用于读取标签页的网址和标题，以便按网站区分对话；网页内容须另行按网站授权
+      permissions: ['sidePanel', 'storage', 'scripting', 'tabs'],
       // 预先声明内部服务，可免去首次使用的授权弹窗
-      host_permissions: [...new Set([site.gitlabUrl, ...site.serviceUrls].map(hostPattern))],
+      // 测试构建预先授权一个示例网站，自动化测试无法点击授权弹窗
+      host_permissions: [...new Set([site.gitlabUrl, ...site.serviceUrls, ...(mode === 'test' ? ['https://docs.example.com'] : [])].map(hostPattern))],
       // 用户自行添加的服务，保存配置时按具体地址申请
       optional_host_permissions: ['http://*/*', 'https://*/*'],
       action: { default_title: '打开 Code Review Copilot' },

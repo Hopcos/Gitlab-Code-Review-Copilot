@@ -1,8 +1,8 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { extractCitations } from '../../lib/citations';
 import { MAX_ROUNDS } from '../../lib/agent';
 import { TOOL_NAMES } from '../../lib/tools';
-import { Answer, answerText, CopyButton } from './Answer';
+import { Answer, answerText, CopyButton, Md } from './Answer';
 import { Composer } from './Composer';
 import { commentBlock, isHidden, viewState } from '../../lib/review';
 import { Thumbs } from './Images';
@@ -27,7 +27,7 @@ function TurnView({ t, s, busy }: { t: Turn; s: Session; busy: boolean }) {
   const [edit, setEdit] = useState(false);
   return (
     <article className="turn">
-      <div className="q"><span className="chip">{t.scopeLabel}</span>{t.skills?.map((x) => <span className="chip" key={x}>/{x}</span>)}{t.files?.map((x) => <span className="chip" key={x} title={x}>@{x.split('/').pop()}</span>)}{t.title ?? t.question}{t.images && <Thumbs images={t.images} />}</div>
+      <div className="q">{t.scopeLabel && <span className="chip page" title={t.page?.url}>{t.scopeLabel}</span>}{t.skills?.map((x) => <span className="chip" key={x}>/{x}</span>)}{t.files?.map((x) => <span className="chip" key={x} title={x}>@{x.split('/').pop()}</span>)}{t.title ?? t.question}{t.images && <Thumbs images={t.images} />}</div>
       {stale && <div className="note">该回答基于旧版本代码，可能已过期</div>}
       {t.notice && <div className="note">{t.notice}</div>}
       {t.tools.length > 0 && (
@@ -38,7 +38,7 @@ function TurnView({ t, s, busy }: { t: Turn; s: Session; busy: boolean }) {
       )}
       {t.reasoning.trim() && !(t.fromMr && store.config.ui.reviewFirst) && <details className="steps"><summary>{running && !t.answer ? '正在思考' : '思考过程'}</summary><div className="think">{t.reasoning}</div></details>}
       {running && !t.answer && !t.reasoning && !t.tools.length && <div className="dim">正在等待 LLM 响应</div>}
-      {t.answer && s.index && <Answer text={t.answer} index={s.index} stale={stale} />}
+      {t.answer && (s.index ? <Answer text={t.answer} index={s.index} stale={stale} /> : !s.ref && <Md text={t.answer} />)}
       {running && s.approvals.map((a) => (
         <div className="approve" key={a.id} role="group" aria-label="确认工具调用">
           <div>AI 请求调用 <b>{a.server} · {a.tool}</b></div>
@@ -51,7 +51,7 @@ function TurnView({ t, s, busy }: { t: Turn; s: Session; busy: boolean }) {
       {!running && (
         <footer>
           {t.answer && <CopyButton text={() => answerText(t.answer)} />}
-          {t.answer && !stale && <button className="ghost" onClick={() => setEdit(!edit)}>写评论</button>}
+          {t.answer && s.ref && !stale && <button className="ghost" onClick={() => setEdit(!edit)}>写评论</button>}
           <button className="ghost" disabled={busy} onClick={() => store.retry(t)}>重试</button>
           {t.usage && <span className="dim" title={`其中 ${t.usage.cached} 命中缓存`}>输入 {fmt(t.usage.prompt)}，输出 {fmt(t.usage.completion)} tokens</span>}
         </footer>
@@ -73,13 +73,37 @@ function Coverage({ s }: { s: Session }) {
   );
 }
 
+/** 非 MR 页面上的通用对话，按域名划分。 */
+function WebChat({ s, list, stick }: { s: Session; list: RefObject<HTMLDivElement | null>; stick: RefObject<boolean> }) {
+  const llm = store.llm, tab = store.tab === 'translate' ? 'translate' : 'chat';
+  return (
+    <>
+      {tab === 'chat' && s.turns.length > 0 && <div className="status">
+        <span className="cover">同一网站的页面共用这段对话</span>
+        {llm && <span className="dim" title={`上下文上限 ${llm.contextWindow.toLocaleString()} tokens`}>上下文 {Math.max(1, Math.round((store.contextUse(s) / llm.contextWindow) * 100))}%</span>}
+        <button className="ghost" onClick={() => store.clear()}>清空</button>
+      </div>}
+      <div className="tabs" role="tablist">{([['chat', '对话'], ['translate', '翻译']] as const).map(([k, n]) => <button key={k} role="tab" aria-selected={tab === k} onClick={() => store.setTab(k)}>{n}</button>)}</div>
+      {tab === 'translate' && <Translate />}
+      <div className="chat" hidden={tab !== 'chat'}>
+        <div className="turns" ref={list} onScroll={(e) => { const x = e.currentTarget; stick.current = x.scrollHeight - x.scrollTop - x.clientHeight < 40; }}>
+          {!s.turns.length && <div className="hint">可以直接聊天。打开输入框上方的「带上本页」后，能针对当前网页或选中的文字提问。<p>在 GitLab Merge Request 页面会自动切换到代码审阅。</p></div>}
+          {s.turns.map((t) => <TurnView key={t.id} t={t} s={s} busy={!!s.abort} />)}
+        </div>
+        <Composer key={s.key} s={s} />
+      </div>
+    </>
+  );
+}
+
 export function Chat() {
   const s = store.current;
   const list = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   useLayoutEffect(() => { const e = list.current; if (e && stick.current) e.scrollTop = e.scrollHeight; });
   useEffect(() => { stick.current = true; }, [s?.key, s?.turns.length]);
-  if (!s) return <div className="empty">打开一个 GitLab Merge Request 页面，这里会自动显示对应的对话。</div>;
+  if (!s) return <div className="empty">正在加载</div>;
+  if (!s.ref) return <WebChat s={s} list={list} stick={stick} />;
   if (s.error) return <div className="empty"><p className="err" role="alert">{s.error}</p><button onClick={() => void store.load(s)}>重试</button></div>;
   if (!s.index) return <div className="empty">正在读取 MR</div>;
   const llm = store.llm, tab = store.tab, ix = s.index;

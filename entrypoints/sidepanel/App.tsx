@@ -15,7 +15,7 @@ export function App() {
     <div className="app">
       <header>
         <div className="title" title={s?.index?.title}>
-          {s ? <><b>!{s.ref.iid}</b> {s.index?.title ?? s.ref.project}</> : <b>Code Review Copilot</b>}
+          {s?.ref ? <><b>!{s.ref.iid}</b> {s.index?.title ?? s.ref.project}</> : s ? <><b>通用对话</b> {s.site || '其他页面'}</> : <b>Code Review Copilot</b>}
         </div>
         {llms.length > 0 && (
           <select aria-label="当前 LLM" value={store.config.activeLlm} disabled={!!s?.abort} onChange={(e) => void store.patch({ activeLlm: e.target.value })}>

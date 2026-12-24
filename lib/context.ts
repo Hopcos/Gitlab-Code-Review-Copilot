@@ -21,7 +21,7 @@ export const BASE_PROMPT = `你是 Code Review 副驾驶，协助人类审阅 Gi
 
 代码格式：行首 + 为新增、- 为删除、空格为未改动；其后的数字，新增和未改动行是新文件行号，删除行是旧文件行号。`;
 
-const LANG: Record<string, string> = { 'zh-CN': '使用简体中文回答。', en: 'Answer in English.' };
+export const LANG: Record<string, string> = { 'zh-CN': '使用简体中文回答。', en: 'Answer in English.' };
 
 export interface Material { messages: ChatMessage[]; full: boolean; included: number; omitted: string[]; tokens: number }
 

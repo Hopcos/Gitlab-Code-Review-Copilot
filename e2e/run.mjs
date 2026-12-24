@@ -109,7 +109,7 @@ async function mockLlm(req, res) {
   if (q.includes('图片颜色')) { send({ content: '看图结果 ![内嵌](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhWpUaQAAAABJRU5ErkJggg==)' }, 'stop'); return end(); }
   if (q.includes('JIRA') && !afterTool) {
     const name = body.tools.map((t) => t.function.name).find((n) => n.includes(q.includes('JIRA-W') ? 'update_issue' : 'get_issue'));
-    send({ tool_calls: [{ index: 0, id: `j${llmLog.length}`, type: 'function', function: { name: name ?? 'none', arguments: '{"issueKey":"ABC-1"}' } }] }, 'tool_calls');
+    send({ tool_calls: [{ index: 0, id: `j${llmLog.length}`, type: 'function', function: { name: name ?? 'none', arguments: JSON.stringify({ issueKey: body.model === 'mw' ? 'ABC-2' : 'ABC-1' }) } }] }, 'tool_calls'); // 单号不同，避免并行场景互相计数
     return end();
   }
   if (q.includes('SLOW')) { for (let i = 0; i < 100 && !res.destroyed; i++) { send({ content: `字${i} ` }); await new Promise((r) => setTimeout(r, 50)); } return end(); }
@@ -154,6 +154,11 @@ async function mockMcp(req, res) {
 const server = createServer({ key: readFileSync(join(tmp, 'k.pem')), cert: readFileSync(join(tmp, 'c.pem')) }, (req, res) => {
   const u = new URL(req.url, 'https://gitlab.example.com');
   if (req.headers.host.startsWith('evil')) { leaked++; return res.end(); }
+  const site = req.headers.host.match(/^(docs|wiki)\./)?.[1];
+  if (site) {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    return res.end(`<!doctype html><title>${site} 页面 ${u.pathname}</title><h1>发布流程 ${u.pathname}</h1><p id="pick">周四冻结代码</p><div style="display:none">隐藏内容</div><input type="password" value="页面密码"><input value="输入框内容">`);
+  }
   if (u.pathname === '/mock-llm/v1/chat/completions') return void mockLlm(req, res);
   if (u.pathname === '/mcp') return void mockMcp(req, res);
   const json = (d, h = {}) => { res.writeHead(200, { 'content-type': 'application/json', ...h }); res.end(JSON.stringify(d)); };
@@ -192,13 +197,13 @@ async function browser(name) {
   const ctx = await chromium.launchPersistentContext(join(tmp, name), {
     channel: 'chromium', headless: true, viewport: { width: 1280, height: 800 },
     args: [`--disable-extensions-except=${ext}`, `--load-extension=${ext}`, '--ignore-certificate-errors',
-      `--host-resolver-rules=MAP gitlab.example.com:443 127.0.0.1:${server.address().port}, MAP evil.example:443 127.0.0.1:${server.address().port}`],
+      `--host-resolver-rules=MAP gitlab.example.com:443 127.0.0.1:${server.address().port}, MAP evil.example:443 127.0.0.1:${server.address().port}, MAP docs.example.com:443 127.0.0.1:${server.address().port}, MAP wiki.example.com:443 127.0.0.1:${server.address().port}`],
   });
   ctx.setDefaultTimeout(15_000);
   const sw = ctx.serviceWorkers()[0] ?? (await ctx.waitForEvent('serviceworker'));
   const login = await ctx.newPage();
   await login.goto('https://gitlab.example.com/login');
-  const open = async (iid) => {
+  const open = async (iid, url = URLS(iid)) => {
     // 各自使用独立窗口：后台标签页不渲染画面，滚动、懒加载和鼠标输入都会失真
     const win = async (url, width) => {
       const [p, tabId] = await Promise.all([
@@ -209,7 +214,7 @@ async function browser(name) {
       await p.waitForLoadState();
       return [p, tabId];
     };
-    const [mr, tabId] = await win(URLS(iid), 1280);
+    const [mr, tabId] = await win(url, 1280);
     const [panel] = await win(`chrome-extension://${new URL(sw.url()).host}/sidepanel.html?tabId=${tabId}`, 420);
     const errors = [];
     panel.on('pageerror', (e) => errors.push(e.message));
@@ -712,6 +717,74 @@ async function extras(b) {
   check(!errors.length, `页面报错：${errors.join('；')}`);
 }
 
+/** 非 MR 页面：通用对话按域名划分，可带上本页内容。 */
+async function webChat(b) {
+  const DOCS = 'https://docs.example.com';
+  const { mr, panel, errors } = await b.open('', `${DOCS}/a`);
+  await importCfg(panel, { ...MOCK, llms: [{ ...MOCK.llms[0], model: 'mw' }] });
+  await panel.getByText('通用对话 docs.example.com').waitFor();
+  check((await panel.getByRole('tab').allTextContents()).join() === '对话,翻译', '通用对话只有对话和翻译');
+  const box = panel.getByLabel('问题'), turns = (n) => until(async () => (await panel.locator('.turn footer').count()) === n, `第 ${n} 轮回答完成`);
+  const req = () => llmLog.findLast((x) => x.body.model === 'mw' && x.body.max_tokens !== 1).body;
+  const users = () => req().messages.filter((m) => m.role === 'user').map((m) => m.content);
+  const ask = async (q, n) => { await box.fill(q); await box.press('Enter'); await turns(n); };
+  const toggle = panel.getByLabel('带上本页');
+
+  // 默认不读页面
+  check(!(await toggle.isChecked()), '默认关闭');
+  await ask('在吗', 1);
+  check(users()[0] === '问题：在吗' && !req().messages.some((m) => String(m.content).includes('周四冻结')), '关闭时不发送页面内容');
+  check(req().messages[0].content.includes('研发团队的助手') && req().tools.every((t) => t.function.name.startsWith('mcp')), '使用通用提示词，只有 MCP 工具');
+  check((await panel.getByRole('button', { name: '写评论' }).count()) === 0, '没有写评论');
+
+  // 带上本页和选中文字
+  await toggle.click();
+  await until(async () => toggle.isChecked(), '打开开关');
+  await mr.locator('#pick').selectText();
+  await panel.getByRole('button', { name: '总结本页' }).click();
+  await turns(2);
+  const sent = users().at(-1);
+  check(sent.includes('发布流程 /a') && sent.includes('用户选中了以下文字：\n周四冻结代码') && sent.includes('问题：总结这个页面'), `应带上页面和选中内容：${sent}`);
+  check(!/页面密码|输入框内容|隐藏内容/.test(JSON.stringify(req())), '不读取密码、输入框和隐藏内容');
+  check((await panel.locator('.q').last().textContent()).includes('选中文字 · docs 页面 /a'), '问题标明所用页面');
+  await shot(panel, 'web-page');
+
+  // 同一域名的另一页面仍是同一对话；内容相同只附一次
+  await mr.goto(`${DOCS}/b`);
+  await panel.locator('.composer .where', { hasText: 'docs 页面 /b' }).waitFor();
+  check((await panel.locator('.turn').count()) === 2, '同一域名共用对话');
+  await ask('这页讲什么', 3);
+  await ask('再说一遍', 4);
+  const all = users().join('\n');
+  check(all.split('<page url=').length === 3 && users().at(-1).includes('见上文') && !users().at(-1).includes('<page url='), `每份页面内容只附一次：${users().at(-1)}`);
+  await ask('查一下 JIRA', 5);
+  check((await panel.locator('.turn').last().textContent()).includes('查找过程'), '通用对话可调用 MCP');
+
+  // 另一个域名是另一段对话，开关按网站记住
+  await mr.goto('https://wiki.example.com/x');
+  await panel.getByText('通用对话 wiki.example.com').waitFor();
+  check((await panel.locator('.turn').count()) === 0 && !(await toggle.isChecked()), '换域名后是新对话且开关关闭');
+  await mr.goto(`${DOCS}/a`);
+  await turns(5);
+  check(await toggle.isChecked(), '回到原网站后开关仍打开');
+  await panel.reload();
+  await turns(5);
+  check(await toggle.isChecked(), '重开侧边栏后对话和开关仍在');
+
+  // MR 页面切换到代码审阅，GitLab 其他页面是通用对话
+  await mr.goto(URLS(310));
+  await panel.getByRole('tab', { name: '疑点' }).waitFor();
+  check((await panel.locator('.turn').count()) === 0 && !(await toggle.count()), 'MR 页面用自己的对话');
+  await mr.goto('https://gitlab.example.com/demo/order-service/-/issues');
+  await panel.getByText('通用对话 gitlab.example.com').waitFor();
+  await mr.goto(`${DOCS}/a`);
+  await turns(5);
+  await panel.getByRole('button', { name: '清空' }).click();
+  await turns(0);
+  await shot(panel, 'web-empty');
+  check(!errors.length, `页面报错：${errors.join('；')}`);
+}
+
 async function realJira(b) {
   const { panel } = await b.open('304');
   await panel.locator('.composer, .settings').first().waitFor();
@@ -763,13 +836,14 @@ const results = [];
 const only = process.env.CRC_ONLY; // 只运行名称包含该文字的场景
 const job = async (name, fn) => { if (only && !name.includes(only)) return; try { await fn(); results.push(true); mark(`通过　${name}`); } catch (e) { results.push(false); mark(`失败　${name}：${e.message.split('\n').slice(0, 4).join(' ')}`); } };
 const real = existsSync('crc-config.local.json') && process.env.CRC_REAL !== '0'; // 打包时只跑模拟场景，不受外部服务影响
-const [b1, b2, b3, b4, b5, b6, b7, b8, b9, b10] = await Promise.all([browser('p1'), browser('p2'), browser('p3'), real ? browser('p4') : null, real ? browser('p5') : null, browser('p6'), real ? browser('p7') : null, browser('p8'), real ? browser('p9') : null, browser('p10')]);
+const [b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11] = await Promise.all([browser('p1'), browser('p2'), browser('p3'), real ? browser('p4') : null, real ? browser('p5') : null, browser('p6'), real ? browser('p7') : null, browser('p8'), real ? browser('p9') : null, browser('p10'), browser('p11')]);
 mark('浏览器已启动');
 { const { mr, panel } = await b1.open('200'); await importCfg(panel, MOCK); await panel.close(); await mr.close(); } // 四个场景共用配置，先导入一次
 try {
   await Promise.all([
     job('疑点、进度与评论', () => review(b8)),
     job('折叠、图片与翻译', () => extras(b10)),
+    job('通用对话与读取网页', () => webChat(b11)),
     ...Object.entries(IIDS).filter(([, s]) => s !== 'review').map(([iid, s]) => job(`交互（${s}）`, () => interactions(b1, iid, s))),
     job('设置与分享', () => settings(b2)),
     job('MCP、SKILL 与导读', () => phase2(b3)),
@@ -785,7 +859,7 @@ try {
     check(llmLog.some((x) => x.body.max_tokens === 1), '应发送预热请求');
   });
 } finally {
-  await Promise.all([b1, b2, b3, b4, b5, b6, b7, b8, b9, b10].map((b) => b?.ctx.close()));
+  await Promise.all([b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11].map((b) => b?.ctx.close()));
   server.closeAllConnections(); server.close();
   rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });
 }

@@ -15,6 +15,11 @@ const QUICK: { name: string; q: string }[] = [
   { name: '缺少哪些测试', q: '这段改动缺少哪些测试？只列出有价值的用例，并说明本 MR 是否已覆盖。' },
   { name: '起草评论', q: '针对这段改动中最值得提出的一个问题，起草一条 Code Review 评论。直接指出问题和建议，不超过 3 句，不贴代码。把评论正文放在语言标记为 comment 的代码块中（```comment）；如果没有值得提的问题就直说。' },
 ];
+const PAGE_QUICK: { name: string; q: string }[] = [
+  { name: '总结本页', q: '总结这个页面的主要内容，分条列出。' },
+  { name: '要点与待办', q: '从这个页面提取结论、待办和需要注意的事项，没有的项不写。' },
+  { name: '解释选中内容', q: '解释我在页面上选中的文字；没有选中内容就说明。' },
+];
 const base = (p: string) => p.split('/').pop()!;
 const MAX_IMAGES = 6, IMAGE_ONLY = '请结合图片回答。';
 
@@ -37,6 +42,7 @@ export function Composer({ s }: { s: Session }) {
     if (nextCaret.current !== null) { b.setSelectionRange(nextCaret.current, nextCaret.current); nextCaret.current = null; }
   }, [text]);
 
+  const web = !s.ref, pageOn = web && store.pageOn, quicks = web ? (pageOn ? PAGE_QUICK : []) : QUICK;
   const info = store.scopeInfo(), scope = store.effectiveScope(), loc = store.effectiveLoc(), busy = !!s.abort;
   const cur = store.loc && s.index?.byHash.get(store.loc.hash);
   const auto = store.autoSkills().filter((x) => !skills.some((y) => y.id === x.id));
@@ -72,23 +78,35 @@ export function Composer({ s }: { s: Session }) {
     } catch { store.say('图片无法读取'); }
   };
   const folded = !!store.prefs.bottomCollapsed;
+  // 没有快捷按钮时，发送按钮放在输入框旁
+  const inline = folded || !quicks.length;
   const action = busy ? <button className="primary" onClick={() => store.stop()}>停止</button> : <button className="primary" disabled={!ready} onClick={send}>发送</button>;
   const avail = (k: Scope) => k === 'mr' || (k === 'selection' ? !!loc?.selection : !!loc);
   return (
     <div className="composer">
-      <div className="scopes" role="group" aria-label="提问范围">
-        {(Object.keys(SCOPE_NAMES) as Scope[]).filter((k) => k !== 'selection' || avail(k)).map((k) => (
-          <button key={k} className="scope" aria-pressed={scope === k} disabled={!avail(k)} onClick={() => { store.scopeMode = store.scopeMode === k ? 'auto' : k; store.emit(); }}>{SCOPE_NAMES[k]}</button>
-        ))}
-        <span className="end">
-          {loc && scope !== 'mr' && <button className="scope" aria-pressed={!!store.pinned} title="固定后，滚动页面不会改变提问范围" onClick={() => { store.pinned = store.pinned ? null : store.loc; store.emit(); }}>{store.pinned ? '已固定' : '固定'}</button>}
-          <button className="fold" aria-expanded={!folded} title={folded ? '展开快捷按钮' : '收起快捷按钮'} onClick={() => store.setPrefs({ bottomCollapsed: !folded })}>{folded ? '▴ 展开' : '▾ 收起'}</button>
-        </span>
-      </div>
-      <div className="line">
-        <div className="where ellipsis" title={info?.label}>{scope === 'mr' ? '针对整个 MR 提问' : info?.label}</div>
-        {cur && <label className="small" title={cur.path}><input type="checkbox" checked={viewState(s.index!, s.review, cur) === 'viewed'} onChange={(e) => store.setViewed(s, [cur], e.target.checked)} /> 已看完此文件</label>}
-      </div>
+      {web ? (
+        <div className="scopes">
+          {store.page ? <>
+            <label className="small" title="打开后，每次提问时读取本页文字和选中内容并发给 LLM。按网站记住"><input type="checkbox" checked={pageOn} onChange={() => void store.togglePage()} /> 带上本页</label>
+            <span className="where ellipsis" title={store.page.url}>{store.page.title || s.site}</span>
+          </> : <span className="where">本页不支持读取内容</span>}
+          {quicks.length > 0 && <span className="end"><button className="fold" aria-expanded={!folded} title={folded ? '展开快捷按钮' : '收起快捷按钮'} onClick={() => store.setPrefs({ bottomCollapsed: !folded })}>{folded ? '▴ 展开' : '▾ 收起'}</button></span>}
+        </div>
+      ) : <>
+        <div className="scopes" role="group" aria-label="提问范围">
+          {(Object.keys(SCOPE_NAMES) as Scope[]).filter((k) => k !== 'selection' || avail(k)).map((k) => (
+            <button key={k} className="scope" aria-pressed={scope === k} disabled={!avail(k)} onClick={() => { store.scopeMode = store.scopeMode === k ? 'auto' : k; store.emit(); }}>{SCOPE_NAMES[k]}</button>
+          ))}
+          <span className="end">
+            {loc && scope !== 'mr' && <button className="scope" aria-pressed={!!store.pinned} title="固定后，滚动页面不会改变提问范围" onClick={() => { store.pinned = store.pinned ? null : store.loc; store.emit(); }}>{store.pinned ? '已固定' : '固定'}</button>}
+            <button className="fold" aria-expanded={!folded} title={folded ? '展开快捷按钮' : '收起快捷按钮'} onClick={() => store.setPrefs({ bottomCollapsed: !folded })}>{folded ? '▴ 展开' : '▾ 收起'}</button>
+          </span>
+        </div>
+        <div className="line">
+          <div className="where ellipsis" title={info?.label}>{scope === 'mr' ? '针对整个 MR 提问' : info?.label}</div>
+          {cur && <label className="small" title={cur.path}><input type="checkbox" checked={viewState(s.index!, s.review, cur) === 'viewed'} onChange={(e) => store.setViewed(s, [cur], e.target.checked)} /> 已看完此文件</label>}
+        </div>
+      </>}
       {(skills.length > 0 || files.length > 0 || auto.length > 0) && (
         <div className="picks">
           {skills.map((x) => <button key={x.id} className="pick" title="点击移除" aria-label={`移除 SKILL ${x.name}`} onClick={() => setSkills(skills.filter((y) => y !== x))}>/{x.name} ×</button>)}
@@ -110,7 +128,7 @@ export function Composer({ s }: { s: Session }) {
             {!items.length && <li className="dim">{store.config.skills.length ? '没有匹配的 SKILL' : '还没有 SKILL，可在设置中添加'}</li>}
           </ul>
         )}
-        <textarea ref={box} rows={2} value={text} placeholder="输入问题，/ 选择 SKILL，@ 选择文件，可粘贴图片" aria-label="问题" title="Enter 发送，Shift+Enter 换行"
+        <textarea ref={box} rows={2} value={text} placeholder={web ? '输入问题，/ 选择 SKILL，可粘贴图片' : '输入问题，/ 选择 SKILL，@ 选择文件，可粘贴图片'} aria-label="问题" title="Enter 发送，Shift+Enter 换行"
           aria-expanded={!!menu && items.length > 0} aria-controls="crc-menu" aria-activedescendant={menu && items.length ? `crc-opt-${at}` : undefined}
           onChange={(e) => { setText(e.target.value); setCaret(e.target.selectionStart); setClosed(false); setActive(0); }}
           onPaste={(e) => {
@@ -131,12 +149,12 @@ export function Composer({ s }: { s: Session }) {
             if (menu && e.key === 'Escape') { e.preventDefault(); return setClosed(true); }
             if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
           }} />
-        {folded && action}
+        {inline && action}
       </div>
-      {!folded && <div className="bar">
+      {!inline && <div className="bar">
         <div className="quick">
-          {QUICK.map((q) => <button key={q.name} disabled={busy} onClick={() => quick(q.q)}>{q.name}</button>)}
-          <button disabled={busy} title="说明改动意图、建议阅读顺序和重点" onClick={() => store.guide()}>生成导读</button>
+          {quicks.map((q) => <button key={q.name} disabled={busy} onClick={() => quick(q.q)}>{q.name}</button>)}
+          {!web && <button disabled={busy} title="说明改动意图、建议阅读顺序和重点" onClick={() => store.guide()}>生成导读</button>}
           {!!s.refs?.length && <button disabled={busy} title="逐条核对参考资料中的要求" onClick={() => store.ask(COMPARE_PROMPT, { scope: 'mr', noJump: true, title: '需求对照' })}>需求对照</button>}
         </div>
         {action}
