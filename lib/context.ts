@@ -21,7 +21,8 @@ export const BASE_PROMPT = `你是 Code Review 副驾驶，协助人类审阅 Gi
 
 代码格式：行首 + 为新增、- 为删除、空格为未改动；其后的数字，新增和未改动行是新文件行号，删除行是旧文件行号。`;
 
-export const LANG: Record<string, string> = { 'zh-CN': '使用简体中文回答。', en: 'Answer in English.' };
+const LANG: Record<string, string> = { 'zh-CN': '使用简体中文回答。', en: 'Answer in English.' };
+export const languageRule = (language: string) => LANG[language] ?? `使用 ${language} 回答。`;
 
 export interface Material { messages: ChatMessage[]; full: boolean; included: number; omitted: string[]; tokens: number }
 
@@ -37,7 +38,7 @@ export function buildMaterial(ix: MrIndex, llm: LlmConfig, custom: string, langu
     const why = f.noise ? '，锁文件或生成代码，未附内容' : !f.lines.length ? '，无可用 diff（可能过大、二进制或仅重命名）' : '';
     return `- ${f.path}${fileTags(f)} +${a} -${d}${why}`;
   });
-  const system = [BASE_PROMPT, LANG[language] ?? `使用 ${language} 回答。`, custom.trim() && `团队补充要求：\n${custom.trim()}`].filter(Boolean).join('\n\n');
+  const system = [BASE_PROMPT, languageRule(language), custom.trim() && `团队补充要求：\n${custom.trim()}`].filter(Boolean).join('\n\n');
   const issues = issueKeys(ix);
   const user = [
     '以下是待审阅的 MR 资料。',

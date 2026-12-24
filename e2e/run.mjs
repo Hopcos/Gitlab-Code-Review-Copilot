@@ -782,6 +782,15 @@ async function webChat(b) {
   await panel.getByRole('button', { name: '清空' }).click();
   await turns(0);
   await shot(panel, 'web-empty');
+  // 通用会话补充要求：设置中保存后附加在内置提示词之后
+  await panel.getByRole('button', { name: '设置' }).click();
+  await panel.getByLabel(/通用会话补充要求/).fill('回答不超过一句');
+  await panel.getByRole('button', { name: '保存', exact: true }).click();
+  await panel.getByText('提示词已保存').waitFor();
+  await panel.getByRole('button', { name: '返回' }).click();
+  await ask('补充要求生效吗', 1);
+  const system = req().messages[0].content;
+  check(system.includes('研发团队的助手') && system.endsWith('补充要求：\n回答不超过一句'), `补充要求应附在内置提示词之后：${system}`);
   check(!errors.length, `页面报错：${errors.join('；')}`);
 }
 

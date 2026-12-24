@@ -1,7 +1,7 @@
 import { runAgent, fitHistory, totalTokens } from '../../lib/agent';
 import { extractCitations, type Citation } from '../../lib/citations';
 import { DEFAULT_CONFIG, isPlaceholder, normalizeConfig, parseConfig, serviceOrigins, type Config, type LlmConfig, type McpConfig, type SkillConfig } from '../../lib/config';
-import { attachText, buildMaterial, buildScope, issueKeys, LANG, type Material, type Scope } from '../../lib/context';
+import { attachText, buildMaterial, buildScope, issueKeys, type Material, type Scope } from '../../lib/context';
 import { ApiError, mrPath, parseMrUrl, type ApiGet, type MrRef } from '../../lib/gitlab';
 import { streamChat, userContent, type ChatMessage, type Usage } from '../../lib/llm';
 import { bindTools, McpClient, toolKind, type McpServerState } from '../../lib/mcp';
@@ -9,7 +9,7 @@ import { PORT, type PageEvent, type PageRequest, type PostResult } from '../../l
 import { loadHeadSha, loadMr, type IndexedFile, type MrIndex } from '../../lib/mr';
 import { createFetcher } from '../../lib/net';
 import { lineUrl, type JumpResult, type JumpTarget, type Loc } from '../../lib/page';
-import { guidePrompt, ISSUES_PROMPT, REVIEW_FIRST_NOTE, WEB_PROMPT } from '../../lib/prompts';
+import { guidePrompt, ISSUES_PROMPT, REVIEW_FIRST_NOTE, webSystem } from '../../lib/prompts';
 import { linksIn, readRef, refKey, refMessages, suggestPages, type RefItem, type RefState } from '../../lib/refs';
 import { translateMessages, type Target } from '../../lib/translate';
 import { commentMessages, emptyReview, escapeQuickActions, FINDING_TOOL, findingsText, isHidden, nextUnviewed, notePosition, recordFindings, setViewed, viewState, type Finding, type FindingStatus, type Review } from '../../lib/review';
@@ -593,7 +593,7 @@ class Store {
       const down = this.mcp.filter((m) => m.status !== 'ok').map((m) => m.config.id);
       if (down.length) turn.notice = [turn.notice, `MCP 未连接，本次未使用：${down.join('、')}`].filter(Boolean).join('；');
       const language = this.config.prompts.language;
-      const prefix: ChatMessage[] = material ? [...material.messages, ...refMessages(s.refs ?? [])] : [{ role: 'system', content: `${WEB_PROMPT}\n\n${LANG[language] ?? `使用 ${language} 回答。`}` }];
+      const prefix: ChatMessage[] = material ? [...material.messages, ...refMessages(s.refs ?? [])] : [{ role: 'system', content: webSystem(language, this.config.prompts.chat) }];
       const tools = [...(web ? [] : [...TOOLS, FINDING_TOOL]), ...mcp.defs];
       // 工具定义同样占用上下文，先从总量中扣除
       const budget = { ...llm, contextWindow: llm.contextWindow - estimateTokens(JSON.stringify(tools)) };

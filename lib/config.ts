@@ -13,7 +13,8 @@ export interface Config {
   activeLlm: string;
   llms: LlmConfig[];
   mcpServers: McpConfig[];
-  prompts: { system: string; language: string; translate: string };
+  /** system 用于 MR 审阅，chat 用于通用会话，均追加在内置提示词之后 */
+  prompts: { system: string; chat: string; language: string; translate: string };
   skills: SkillConfig[];
   ui: { autoJump: boolean; prewarm: boolean; reviewFirst: boolean };
 }
@@ -23,7 +24,7 @@ declare const __GITLAB_URL__: string; // 构建时写入，见 wxt.config.ts
 const GITLAB_URL = typeof __GITLAB_URL__ === 'string' ? __GITLAB_URL__ : 'https://gitlab.example.com';
 export const DEFAULT_CONFIG: Config = {
   version: 1, gitlab: { baseUrl: GITLAB_URL }, activeLlm: '', llms: [], mcpServers: [],
-  prompts: { system: '', language: 'zh-CN', translate: TRANSLATE_PROMPT }, skills: [], ui: { autoJump: true, prewarm: true, reviewFirst: false },
+  prompts: { system: '', chat: '', language: 'zh-CN', translate: TRANSLATE_PROMPT }, skills: [], ui: { autoJump: true, prewarm: true, reviewFirst: false },
 };
 
 const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -84,6 +85,7 @@ export function normalizeConfig(raw: unknown): Config {
   });
   const prompts = { ...DEFAULT_CONFIG.prompts, ...raw.prompts };
   if (typeof prompts.translate !== 'string' || !prompts.translate.trim()) prompts.translate = TRANSLATE_PROMPT;
+  if (typeof prompts.chat !== 'string') prompts.chat = '';
   uniqueIds(llms, 'llms'); uniqueIds(mcpServers, 'mcpServers'); uniqueIds(skills, 'skills');
   const activeLlm = raw.activeLlm || llms[0]?.id || '';
   if (activeLlm && !llms.some((l) => l.id === activeLlm)) throw new Error('activeLlm 未指向已配置的 LLM');
@@ -145,7 +147,7 @@ export function importConfig(cur: Config, incoming: Config, mode: 'merge' | 'rep
     activeLlm: cur.activeLlm || inc.activeLlm,
     llms: mergeById(cur.llms, inc.llms), mcpServers: mergeById(cur.mcpServers, inc.mcpServers), skills: mergeById(cur.skills, inc.skills),
     // 导入方未改过的默认值，不覆盖本机的修改
-    prompts: { ...(inc.prompts.system ? inc.prompts : cur.prompts), translate: inc.prompts.translate !== TRANSLATE_PROMPT ? inc.prompts.translate : cur.prompts.translate }, ui: cur.llms.length ? cur.ui : inc.ui,
+    prompts: { ...(inc.prompts.system ? inc.prompts : cur.prompts), chat: inc.prompts.chat || cur.prompts.chat, translate: inc.prompts.translate !== TRANSLATE_PROMPT ? inc.prompts.translate : cur.prompts.translate }, ui: cur.llms.length ? cur.ui : inc.ui,
   });
 }
 export function describeImport(cur: Config, incoming: Config): string[] {
@@ -158,7 +160,8 @@ export function describeImport(cur: Config, incoming: Config): string[] {
   return [
     ...cmp('LLM', cur.llms, inc.llms, (x) => `（${x.baseUrl}）`), ...cmp('MCP', cur.mcpServers, inc.mcpServers, (x) => `（${x.url}）`),
     ...cmp('SKILL', cur.skills, inc.skills, () => ''),
-    ...(inc.prompts.system && inc.prompts.system !== cur.prompts.system ? ['变更 自定义提示词'] : []),
+    ...(inc.prompts.system && inc.prompts.system !== cur.prompts.system ? ['变更 MR 审阅补充要求'] : []),
+    ...(inc.prompts.chat && inc.prompts.chat !== cur.prompts.chat ? ['变更 通用会话补充要求'] : []),
     ...(inc.prompts.translate !== TRANSLATE_PROMPT && inc.prompts.translate !== cur.prompts.translate ? ['变更 翻译提示词'] : []),
     ...missingSecrets(inc).map((s) => `需要补填密钥：${s}`),
   ];

@@ -58,16 +58,18 @@ export function SkillSettings() {
 export function PromptSettings() {
   const p = store.config.prompts;
   const [text, setText] = useState(p.system);
-  const dirty = text !== p.system;
+  const [chat, setChat] = useState(p.chat);
+  const dirty = text !== p.system || chat !== p.chat;
   const [tr, setTr] = useState(p.translate);
   useEffect(() => setTr(p.translate), [p.translate]);
   const saveTr = (translate: string) => void store.patch({ prompts: { ...store.config.prompts, translate } }).then(() => { setTr(store.config.prompts.translate); store.say('翻译提示词已保存'); });
   return (
     <section>
       <h2>提示词</h2>
-      <Field label="团队补充要求（附加在内置提示词之后，对所有提问生效）"><textarea rows={4} value={text} placeholder="例如：后端使用 TypeScript；金额一律用整数分表示。" onChange={(e) => setText(e.target.value)} /></Field>
+      <Field label="MR 审阅补充要求（附加在内置提示词之后，用于 Merge Request 页面的对话）"><textarea rows={4} value={text} placeholder="例如：后端使用 TypeScript；金额一律用整数分表示。" onChange={(e) => setText(e.target.value)} /></Field>
+      <Field label="通用会话补充要求（附加在内置提示词之后，用于其他页面的对话）"><textarea rows={4} value={chat} placeholder="例如：回答尽量简短；总结页面时按结论、风险、待办分组。" onChange={(e) => setChat(e.target.value)} /></Field>
       <Field label="回答语言"><select value={p.language} onChange={(e) => void store.patch({ prompts: { ...p, language: e.target.value } })}><option value="zh-CN">简体中文</option><option value="en">English</option>{!['zh-CN', 'en'].includes(p.language) && <option>{p.language}</option>}</select></Field>
-      {dirty && <><button className="primary" onClick={() => void store.patch({ prompts: { ...store.config.prompts, system: text } }).then(() => store.say('提示词已保存'))}>保存</button> <button onClick={() => setText(p.system)}>取消</button></>}
+      {dirty && <><button className="primary" onClick={() => void store.patch({ prompts: { ...store.config.prompts, system: text, chat } }).then(() => store.say('提示词已保存'))}>保存</button> <button onClick={() => { setText(p.system); setChat(p.chat); }}>取消</button></>}
       <Field label="翻译提示词（{{target}} 会换成目标语言）"><textarea rows={8} value={tr} onChange={(e) => setTr(e.target.value)} /></Field>
       <div className="row">
         {tr !== p.translate && <><button className="primary" onClick={() => saveTr(tr)}>保存翻译提示词</button><button onClick={() => setTr(p.translate)}>取消</button></>}
