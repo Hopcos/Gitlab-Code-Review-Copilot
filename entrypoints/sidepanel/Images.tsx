@@ -59,7 +59,7 @@ function Viewer({ images, start }: { images: string[]; start: number }) {
   });
   return (
     <div className="viewer" role="dialog" aria-modal="true" aria-label="查看图片" tabIndex={-1} ref={box}>
-      <div className="tools">
+      <div className="viewer-bar">
         <button onClick={() => setZoom(clamp(zoom / 1.25))} aria-label="缩小">−</button>
         <button onClick={reset} title="恢复适应窗口">{Math.round(zoom * 100)}%</button>
         <button onClick={() => setZoom(clamp(zoom * 1.25))} aria-label="放大">＋</button>

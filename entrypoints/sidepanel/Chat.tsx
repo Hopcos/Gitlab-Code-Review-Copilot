@@ -4,7 +4,7 @@ import { MAX_ROUNDS } from '../../lib/agent';
 import { TOOL_NAMES } from '../../lib/tools';
 import { Answer, answerText, CopyButton } from './Answer';
 import { Composer } from './Composer';
-import { firstCodeBlock, isHidden, viewState } from '../../lib/review';
+import { commentBlock, isHidden, viewState } from '../../lib/review';
 import { Thumbs } from './Images';
 import { Refs } from './Refs';
 import { Translate } from './Translate';
@@ -12,6 +12,14 @@ import { CommentEditor, Findings, Progress } from './Review';
 import { store, type Tab, type Session, type Turn } from './store';
 
 const fmt = (n: number) => (n >= 10_000 ? `${(n / 10_000).toFixed(1)} 万` : String(n));
+
+/** 回答里已有评论草稿就直接用，否则现生成一条简短的。 */
+function AnswerComment({ t, s, onDone }: { t: Turn; s: Session; onDone: () => void }) {
+  const at = extractCitations(s.index!, t.answer).list.find((c) => c.line);
+  const ready = answerText(commentBlock(t.answer));
+  return <CommentEditor s={s} at={at} initial={ready} onDone={onDone}
+    draft={ready ? undefined : async (signal, onText) => answerText(await store.draftComment(t, answerText(t.answer), at, signal, onText))} />;
+}
 
 function TurnView({ t, s, busy }: { t: Turn; s: Session; busy: boolean }) {
   const stale = !!s.index && t.headSha !== s.index.headSha;
@@ -48,7 +56,7 @@ function TurnView({ t, s, busy }: { t: Turn; s: Session; busy: boolean }) {
           {t.usage && <span className="dim" title={`其中 ${t.usage.cached} 命中缓存`}>输入 {fmt(t.usage.prompt)}，输出 {fmt(t.usage.completion)} tokens</span>}
         </footer>
       )}
-      {edit && s.index && <CommentEditor s={s} at={extractCitations(s.index, t.answer).list.find((c) => c.line)} initial={answerText(firstCodeBlock(t.answer))} onDone={() => setEdit(false)} />}
+      {edit && s.index && <AnswerComment t={t} s={s} onDone={() => setEdit(false)} />}
     </article>
   );
 }

@@ -12,7 +12,7 @@ import { lineUrl, type JumpResult, type JumpTarget, type Loc } from '../../lib/p
 import { guidePrompt, ISSUES_PROMPT, REVIEW_FIRST_NOTE } from '../../lib/prompts';
 import { linksIn, readRef, refKey, refMessages, suggestPages, type RefItem, type RefState } from '../../lib/refs';
 import { translateMessages, type Target } from '../../lib/translate';
-import { emptyReview, escapeQuickActions, FINDING_TOOL, findingsText, isHidden, nextUnviewed, notePosition, recordFindings, setViewed, viewState, type Finding, type FindingStatus, type Review } from '../../lib/review';
+import { commentMessages, emptyReview, escapeQuickActions, FINDING_TOOL, findingsText, isHidden, nextUnviewed, notePosition, recordFindings, setViewed, viewState, type Finding, type FindingStatus, type Review } from '../../lib/review';
 import { autoSkills, skillText } from '../../lib/skills';
 import { estimateTokens } from '../../lib/tokens';
 import { runTool, TOOLS } from '../../lib/tools';
@@ -402,6 +402,17 @@ class Store {
     }
     if (finding) this.setReview(s, { ...s.review, findings: s.review.findings.map((f) => (f.id === finding.id ? { ...f, status: f.status === 'open' ? 'confirmed' : f.status, published: { kind, at: Date.now() } } : f)) });
     this.say(kind === 'draft' ? '已存为待提交评论，刷新页面后可见；在 GitLab 提交审阅后其他人才能看到' : '评论已发布，刷新页面后可见');
+  }
+
+  /** 把回答改写成简短评论；只在用户点「写评论」时调用。 */
+  async draftComment(t: Turn, answer: string, at: Citation | undefined, signal: AbortSignal, onText: (s: string) => void): Promise<string> {
+    const llm = this.llm;
+    if (!llm) throw new Error('请先配置 LLM');
+    if (isPlaceholder(llm.apiKey)) throw new Error(`请先填写 LLM「${llm.name}」的密钥`);
+    const messages = commentMessages(t.title ?? t.question, answer, this.config.prompts.language, at?.line ? { path: at.path, line: at.from, text: at.line.text } : undefined);
+    let out = '';
+    const r = await streamChat(llm, { messages, maxTokens: Math.min(llm.maxOutputTokens, 8000), signal, onDelta: (d) => { if (d.content) { out += d.content; onText(out); } } });
+    return r.content.trim();
   }
 
   // ---- LLM ----

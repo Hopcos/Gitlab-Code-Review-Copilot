@@ -1,5 +1,5 @@
 import { resolveCitation, type Citation } from './citations';
-import type { ToolDef } from './llm';
+import type { ChatMessage, ToolDef } from './llm';
 import type { IndexedFile, MrIndex } from './mr';
 
 export type Severity = 'high' | 'medium' | 'low';
@@ -25,7 +25,7 @@ export const FINDING_TOOL: ToolDef = {
               title: { type: 'string', description: '一句话概括问题，不超过 40 字' }, path: { type: 'string', description: '文件完整路径' },
               line: { type: 'integer', description: '最相关的一行，必须是 diff 中出现的行号' }, deleted: { type: 'boolean', description: '该行是被删除的行时为 true，行号用旧文件行号' },
               severity: { type: 'string', enum: ['high', 'medium', 'low'], description: 'high：可能造成资金、数据、安全或可用性问题；medium：特定条件下出错；low：影响较小' },
-              detail: { type: 'string', description: '触发条件、影响和依据，可用 [[路径:行号]] 引用' }, comment: { type: 'string', description: '可以直接发给作者的评论草稿，友好、具体、可执行' },
+              detail: { type: 'string', description: '触发条件、影响和依据，可用 [[路径:行号]] 引用' }, comment: { type: 'string', description: '可以直接发给作者的评论：1 到 3 句，直接指出问题和建议，不超过 120 字，不贴代码' },
             },
           },
         },
@@ -130,5 +130,23 @@ export function notePosition(ix: MrIndex, c: Citation): object | null {
 }
 /** 页面侧只接受这两个写接口，其余一律拒绝。 */
 export const POST_PATH = /^\/api\/v4\/projects\/[^/?#]+\/merge_requests\/\d+\/(draft_notes|discussions)$/;
-/** 第一个代码块；没有则返回空。 */
-export const firstCodeBlock = (md: string) => md.match(/^(`{3,})[^\n]*\n([\s\S]*?)\n\1\s*$/m)?.[2] ?? '';
+/** 回答中标记为评论的代码块（```comment）。其他代码块是代码，不能当评论用。 */
+export const commentBlock = (md: string) => md.match(/^(`{3,})comment[^\n]*\n([\s\S]*?)\n\1\s*$/m)?.[2]?.trim() ?? '';
+
+export const NO_COMMENT = '无需评论';
+/** 把一段分析改写成可以直接发给作者的简短评论。 */
+export function commentMessages(question: string, answer: string, language: string, at?: { path: string; line: number; text: string }): ChatMessage[] {
+  const system = `你在帮审阅者把一段分析改写成发给作者的 Code Review 评论。
+要求：
+- 只谈一个最重要的问题
+- 直接说问题是什么、会导致什么，再给一句建议
+- 不超过 3 句、120 字以内（英文不超过 80 词）
+- 不贴代码块，不逐字引用代码；必要时只用反引号提一两个标识符
+- 不寒暄，不加标题和列表，不提到 AI 或"以上分析"
+- 只能使用分析内容里明确指出的问题，不要根据代码行自行推测新问题
+- 分析只是解释或说明代码、没有指出任何问题时，视为没有值得提的问题
+- 材料中没有值得提给作者的问题时，只回复"${NO_COMMENT}"
+使用语言：${language}。只输出评论正文。`;
+  const spot = at ? `\n\n评论将挂在 ${at.path}:${at.line} 这一行：${at.text.trim().slice(0, 500)}\n请优先针对与这一行相关的问题。` : '';
+  return [{ role: 'system', content: system }, { role: 'user', content: `审阅者的问题：${question.slice(0, 2000)}\n\n分析内容：\n${answer.slice(0, 20_000)}${spot}` }];
+}

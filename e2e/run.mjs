@@ -105,6 +105,7 @@ async function mockLlm(req, res) {
     if (q === 'WAIT') { send({ content: '部分' }); return; }
     send({ content: `**译文** ${q}\n第二行\n\n![远程](https://evil.example/t.png)` }, 'stop'); return end();
   }
+  if (body.messages[0].content.includes('改写成发给作者')) { send({ content: '这里缺少幂等校验，重试会重复提交。建议加唯一单号。' }, 'stop'); return end(); }
   if (q.includes('图片颜色')) { send({ content: '看图结果 ![内嵌](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhWpUaQAAAABJRU5ErkJggg==)' }, 'stop'); return end(); }
   if (q.includes('JIRA') && !afterTool) {
     const name = body.tools.map((t) => t.function.name).find((n) => n.includes(q.includes('JIRA-W') ? 'update_issue' : 'get_issue'));
@@ -553,7 +554,10 @@ async function review(b) {
   await tab('对话').click();
   const last = panel.locator('.turn').last(), box = panel.getByLabel('评论内容');
   await last.getByRole('button', { name: '写评论' }).click();
-  check((await box.inputValue()) === '建议补充测试', '预填回答中的草稿');
+  await until(async () => (await box.inputValue()) === '这里缺少幂等校验，重试会重复提交。建议加唯一单号。', '生成简短评论，而不是回答里的代码块：' + (await box.inputValue()));
+  const ask = llmLog.findLast((x) => x.raw.includes('改写成发给作者')).body;
+  check(!ask.tools && ask.messages.length === 2 && ask.messages[1].content.includes(`${F(30)}:13 这一行`), '生成评论时只发回答和所在行');
+  await shot(panel, 'draft');
   await box.fill('FAIL'); await last.getByRole('button', { name: '存为待提交评论' }).click();
   await last.getByText('HTTP 400').waitFor();
   await box.fill('DROP'); await last.getByRole('button', { name: '存为待提交评论' }).click();
@@ -620,6 +624,10 @@ async function extras(b) {
   await panel.getByRole('button', { name: '移除图片 2' }).click();
   await panel.getByRole('button', { name: '查看图片 1' }).click();
   const viewer = panel.getByRole('dialog');
+  // 图片必须真的可见：有足够尺寸，且位于图片中心的最上层元素就是它
+  const seen = await viewer.locator('img').evaluate((e) => { const r = e.getBoundingClientRect(), v = e.closest('.stage').getBoundingClientRect(); return { w: Math.round(r.width), h: Math.round(r.height), stage: Math.round(v.height), top: document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === e }; });
+  check(seen.w > 200 && seen.h > 50 && seen.stage > 500 && seen.top, `弹窗中看不到图片：${JSON.stringify(seen)}`);
+  await shot(panel, 'viewer');
   await viewer.getByRole('button', { name: '放大' }).click();
   check((await viewer.getByTitle('恢复适应窗口').textContent()) === '125%', '按钮放大');
   await panel.keyboard.press('-'); await panel.keyboard.press('-');

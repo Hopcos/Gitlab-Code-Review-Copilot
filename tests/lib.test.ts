@@ -14,7 +14,7 @@ import { autoSkills, globMatch } from '../lib/skills';
 import { attachText, issueKeys } from '../lib/context';
 import { adfToText, htmlToText } from '../lib/richtext';
 import { issueToText, linksIn, pageToText, parseRefs, readRef, refMessages, suggestPages } from '../lib/refs';
-import { emptyReview, escapeQuickActions, findingsText, firstCodeBlock, isHidden, locateFinding, mentions, nextUnviewed, notePosition, POST_PATH, recordFindings, setViewed, viewState } from '../lib/review';
+import { emptyReview, escapeQuickActions, findingsText, commentBlock, commentMessages, isHidden, locateFinding, mentions, nextUnviewed, notePosition, POST_PATH, recordFindings, setViewed, viewState } from '../lib/review';
 import { findMenu } from '../lib/menu';
 import { createFetcher } from '../lib/net';
 
@@ -394,5 +394,15 @@ describe('疑点、进度与评论', () => {
     expect(POST_PATH.test('/api/v4/projects/a%2Fb/merge_requests/1/draft_notes')).toBe(true);
     for (const p of ['/api/v4/projects/a%2Fb/merge_requests/1/approve', '/api/v4/projects/1/merge_requests/1/merge', '/api/v4/projects/1/merge_requests/1/draft_notes/bulk_publish', '/api/v4/projects/1/merge_requests/1/discussions?x', 'https://e.com/api/v4/projects/1/merge_requests/1/discussions']) expect(POST_PATH.test(p), p).toBe(false);
   });
-  it('取第一个代码块', () => expect([firstCodeBlock('a\n```md\n评论\n第二行\n```\nb'), firstCodeBlock('无')]).toEqual(['评论\n第二行', '']));
+  it('只把标记为 comment 的代码块当作评论，代码不算', () => {
+    expect(commentBlock('问题代码：\n```ts\nconst a = 1;\n```\n建议：\n```comment\n缺少校验。\n请补上。\n```\n')).toBe('缺少校验。\n请补上。');
+    for (const s of ['```ts\nconst a = 1;\n```', '```\nx\n```', '无']) expect(commentBlock(s), s).toBe('');
+  });
+  it('生成评论的要求：简短、直指问题，并指明所在行', () => {
+    const [sys, user] = commentMessages('有什么问题', '分析'.repeat(20_000), 'zh-CN', { path: 'a.ts', line: 3, text: '  pay();' });
+    expect(sys!.content).toContain('不超过 3 句');
+    expect(sys!.content).toContain('使用语言：zh-CN');
+    expect(user!.content).toContain('a.ts:3 这一行：pay();');
+    expect((user!.content as string).length).toBeLessThan(21_000);
+  });
 });

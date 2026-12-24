@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Citation } from '../../lib/citations';
-import { escapeQuickActions, isHidden, locateFinding, mentions, viewState, type Finding, type FindingStatus } from '../../lib/review';
+import { escapeQuickActions, isHidden, locateFinding, mentions, NO_COMMENT, viewState, type Finding, type FindingStatus } from '../../lib/review';
 import { Answer } from './Answer';
 import { store, type Session } from './store';
 import { errText } from './ui';
@@ -10,22 +10,44 @@ const STATUS: [FindingStatus, string][] = [['confirmed', '确认'], ['false', '�
 const base = (p: string) => p.split('/').pop()!;
 const where = (c: Citation) => `${base(c.path)}:${c.from}${c.old ? '（旧）' : ''}`;
 
-export function CommentEditor({ s, at, initial, finding, onDone }: { s: Session; at?: Citation; initial: string; finding?: Finding; onDone: () => void }) {
+type Draft = (signal: AbortSignal, onText: (s: string) => void) => Promise<string>;
+export function CommentEditor({ s, at, initial, draft, finding, onDone }: { s: Session; at?: Citation; initial: string; draft?: Draft; finding?: Finding; onDone: () => void }) {
   const [text, setText] = useState(initial);
   const [onLine, setOnLine] = useState(!!at?.line);
   const [arm, setArm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
+  const [writing, setWriting] = useState(false);
+  const job = useRef<AbortController>(undefined);
+  const make = useRef(draft);
+  const generate = useCallback(async () => {
+    if (!make.current) return;
+    job.current?.abort();
+    const abort = (job.current = new AbortController());
+    setWriting(true); setMsg(''); setText(''); setArm(false);
+    try {
+      const out = await make.current(abort.signal, (t) => { if (abort === job.current) setText(t); });
+      if (abort !== job.current) return;
+      const none = !out || out.startsWith(NO_COMMENT);
+      setText(none ? '' : out);
+      if (none) setMsg('这条回答里没有需要提给作者的问题，可以自己填写');
+    } catch (e) {
+      if (abort === job.current && !abort.signal.aborted) setMsg(`草稿生成失败：${errText(e)}`);
+    }
+    if (abort === job.current) setWriting(false);
+  }, []);
+  useEffect(() => { void generate(); return () => job.current?.abort(); }, [generate]);
   const ping = mentions(text), slash = escapeQuickActions(text) !== text.replace(/\r\n?/g, '\n');
   const post = async (kind: 'draft' | 'comment') => {
     setBusy(true); setMsg('');
     try { await store.publish(s, kind, text, onLine ? at : undefined, finding); onDone(); } catch (e) { setMsg(errText(e)); setBusy(false); setArm(false); }
   };
-  const off = busy || !text.trim() || !!s.newSha;
+  const off = busy || writing || !text.trim() || !!s.newSha;
   return (
     <div className="card">
       {at?.line ? <label className="check"><input type="checkbox" checked={onLine} onChange={(e) => setOnLine(e.target.checked)} /> 评论在 {where(at)} 这一行</label> : <div className="dim small">将作为 MR 的整体评论</div>}
-      <textarea rows={6} value={text} aria-label="评论内容" onChange={(e) => { setText(e.target.value); setArm(false); }} />
+      <textarea rows={6} value={text} aria-label="评论内容" readOnly={writing} placeholder={writing ? '正在生成评论草稿' : ''} onChange={(e) => { setText(e.target.value); setArm(false); }} />
+      {draft && <div className="row small dim">{writing ? '正在根据回答生成简短评论' : <><span>草稿由 AI 生成，发布前请核对</span><button className="link" onClick={() => void generate()}>重新生成</button></>}</div>}
       {slash && <p className="dim small">以 / 开头的行会自动转义，避免触发 GitLab 快捷命令。</p>}
       {ping.length > 0 && <p className="err small">发布后会通知：{ping.join('、')}</p>}
       {s.newSha && <p className="err small">MR 有新提交，请先更新再评论。</p>}
