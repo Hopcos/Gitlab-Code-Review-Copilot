@@ -28,6 +28,20 @@ export function Translate() {
         {t.output ? <Md text={t.output} /> : !t.busy && !t.error && <p className="dim">译文显示在这里。提示词可在设置中修改。</p>}
       </div>
       {t.output && !t.busy && <div className="row"><CopyButton text={() => t.output} label="复制译文" /></div>}
+      {store.history.length > 0 && (
+        <details className="history" open>
+          <summary>最近翻译（{store.history.length}）</summary>
+          <ul aria-label="翻译历史">
+            {store.history.map((h) => (
+              <li key={`${h.target}:${h.source}`}>
+                <button aria-current={h.source === t.source && h.output === t.output} title={h.source.slice(0, 500)} onClick={() => store.recall(h)}>
+                  <span>{h.source.slice(0, 200)}</span><span className="dim">{h.output.slice(0, 200)}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
     </div>
   );
 }

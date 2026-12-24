@@ -679,6 +679,25 @@ async function extras(b) {
   await out.getByText('部分').waitFor();
   await panel.getByRole('button', { name: '停止' }).click();
   await panel.getByRole('button', { name: '翻译', exact: true }).waitFor();
+  // 历史：停止的不记录；重开后原文、译文与历史仍在；点击取回并排到最前
+  const history = panel.getByRole('list', { name: '翻译历史' }).getByRole('button');
+  const sources = () => history.locator('span:first-child').allTextContents();
+  check((await sources()).join() === 'idempotent,幂等', `历史顺序：${await sources()}`);
+  await history.nth(1).click();
+  check((await src.inputValue()) === '幂等' && (await out.textContent()).includes('第二行'), '从历史取回原文与译文');
+  check((await sources()).join() === '幂等,idempotent', '点击的记录排到最前');
+  const shown = await out.textContent();
+  await panel.reload();
+  await panel.getByRole('tab', { name: '翻译' }).click();
+  check((await src.inputValue()) === '幂等' && (await out.textContent()) === shown, '重开后原文与译文仍在');
+  check((await sources()).join() === '幂等,idempotent', '重开后历史仍在');
+  // 只保留最近 20 条
+  await b.sw.evaluate(() => chrome.storage.local.set({ translations: Array.from({ length: 20 }, (_, i) => ({ source: `旧${i}`, output: 'x', target: 'auto' })) }));
+  await history.filter({ hasText: '旧19' }).waitFor();
+  await src.fill('newest'); await src.press('Control+Enter');
+  await history.filter({ hasText: 'newest' }).waitFor();
+  check((await history.count()) === 20 && !(await history.filter({ hasText: '旧19' }).count()), '超出 20 条丢弃最旧的');
+  await shot(panel, 'history');
   await panel.getByRole('tab', { name: '对话' }).click();
   check((await panel.locator('.turn').count()) === 3, '翻译不进入对话');
   // 翻译提示词：设置中修改后写入配置，可恢复默认

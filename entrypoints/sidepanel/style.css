@@ -123,4 +123,10 @@ progress { flex: 1; min-width: 80px; accent-color: var(--accent); }
 .translate .src { flex: 3; min-height: 60px; resize: none; }
 .translate .out { flex: 7; min-height: 0; overflow-y: auto; border: 1px solid var(--line); border-radius: 4px; padding: 8px 10px; overflow-wrap: anywhere; }
 .translate .out .md p, .translate .out .md li { white-space: pre-wrap; }
+.translate .history { flex: none; max-height: 30%; overflow-y: auto; font-size: 12px; }
+.history summary { color: var(--dim); cursor: pointer; }
+.history ul { list-style: none; margin: 4px 0 0; padding: 0; }
+.history button { display: flex; gap: 8px; width: 100%; text-align: left; background: none; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; padding: 3px 4px; }
+.history button:hover, .history button[aria-current=true] { background: var(--sub); }
+.history button span { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .translate .row { margin: 0; } .translate select { max-width: 45%; }

@@ -32,6 +32,8 @@ export type Tab = 'chat' | 'findings' | 'progress' | 'translate';
 /** 本机界面习惯，不随配置分享 */
 export interface Prefs { topCollapsed?: boolean; bottomCollapsed?: boolean; translateLlm?: string }
 export interface Translation { source: string; output: string; target: Target; busy: boolean; error?: string }
+export type Translated = Pick<Translation, 'source' | 'output' | 'target'>;
+const HISTORY_MAX = 20;
 export interface Session {
   key: string; ref: MrRef; index?: MrIndex; loading: boolean; error?: string; newSha?: string;
   turns: Turn[]; abort?: AbortController; canReturn: boolean; warm?: string; material?: { key: string; m: Material }; approvals: Approval[];
@@ -59,6 +61,8 @@ class Store {
   toast = '';
   prefs: Prefs = {};
   translation: Translation = { source: '', output: '', target: 'auto', busy: false };
+  /** 最近的翻译，最新的在前 */
+  history: Translated[] = [];
   viewer: { images: string[]; index: number } | null = null;
   private translating?: AbortController;
   focusTick = 0;
@@ -85,7 +89,26 @@ class Store {
   setPrefs(p: Partial<Prefs>) { this.prefs = { ...this.prefs, ...p }; this.emit(); void chrome.storage.local.set({ prefs: this.prefs }); }
 
   // ---- 翻译：独立于 MR 与对话 ----
-  setTranslation(p: Partial<Translation>) { this.translation = { ...this.translation, ...p }; this.emit(); }
+  /** 原文与译文存本机，关闭侧边栏后重新打开仍在。 */
+  setTranslation(p: Partial<Translation>) {
+    this.translation = { ...this.translation, ...p };
+    this.emit();
+    const { source, output, target } = this.translation;
+    void chrome.storage.local.set({ translation: { source, output, target } }).catch(() => this.say('翻译内容未能保存到本机'));
+  }
+  /** 放到历史最前面；原文和目标语言相同的旧记录被替换。 */
+  private remember({ source, output, target }: Translated) {
+    this.history = [{ source, output, target }, ...this.history.filter((h) => h.source !== source || h.target !== target)].slice(0, HISTORY_MAX);
+    this.emit();
+    void chrome.storage.local.set({ translations: this.history }).catch(() => this.say('翻译历史未能保存到本机'));
+  }
+  /** 从历史取回原文与译文，并作为最近一次翻译。 */
+  recall(h: Translated) {
+    this.translating?.abort();
+    this.translating = undefined;
+    this.setTranslation({ ...h, busy: false, error: undefined });
+    this.remember(h);
+  }
   stopTranslate() { this.translating?.abort(); }
   async translate() {
     const { source, target } = this.translation;
@@ -104,6 +127,7 @@ class Store {
       const r = await streamChat(llm, { messages, maxTokens, signal: abort.signal, onDelta: (d) => { if (d.content && abort === this.translating) { output += d.content; this.translation.output = output; this.emitSoon(); } } });
       if (abort !== this.translating) return;
       this.setTranslation({ output: r.content, busy: false, error: !r.content ? 'LLM 没有返回内容，请重试' : r.finish === 'length' ? '达到长度上限，译文可能不完整' : undefined });
+      if (r.content) this.remember({ source, output: r.content, target });
     } catch (e) {
       if (abort === this.translating) this.setTranslation({ busy: false, error: abort.signal.aborted ? undefined : errText(e) });
     }
@@ -111,8 +135,10 @@ class Store {
 
   // ---- 启动与标签页跟随 ----
   async init() {
-    const local = await chrome.storage.local.get(['config', 'prefs']);
+    const local = await chrome.storage.local.get(['config', 'prefs', 'translation', 'translations']);
     this.prefs = (local.prefs as Prefs | undefined) ?? {};
+    this.translation = { ...this.translation, ...(local.translation as Translated | undefined) };
+    this.history = (local.translations as Translated[] | undefined) ?? [];
     try { if (local.config) this.config = parseConfig(local.config as string); } catch (e) { this.say(`已保存的配置无法读取：${errText(e)}`); }
     this.ready = true;
     this.syncMcp();
@@ -125,6 +151,7 @@ class Store {
         const v = c[REVIEW_PREFIX + s.key]?.newValue as { by?: string; review?: Review } | undefined;
         if (v?.review && v.by !== this.writer) { s.review = v.review; this.emit(); }
       }
+      if (c.translations) { this.history = (c.translations.newValue as Translated[] | undefined) ?? []; this.emit(); }
       if (!c.config?.newValue) return;
       try { this.config = parseConfig(c.config.newValue as string); this.syncMcp(); this.emit(); } catch { /* 忽略 */ }
     });
