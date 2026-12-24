@@ -1,6 +1,9 @@
+import { TRANSLATE_PROMPT } from './prompts';
 export interface LlmConfig {
   id: string; name: string; type: 'openai-compatible'; baseUrl: string; model: string; apiKey: string;
   contextWindow: number; maxOutputTokens: number; fullDiffTokens: number;
+  /** 模型能否识别图片 */
+  multimodal?: boolean;
 }
 export interface McpConfig { id: string; enabled?: boolean; url: string; headers?: Record<string, string>; enabledTools?: string[]; autoApprove?: string[] }
 export interface SkillConfig { id: string; name: string; description: string; match: string[]; instructions: string; tools: string[]; enabled: boolean }
@@ -10,7 +13,7 @@ export interface Config {
   activeLlm: string;
   llms: LlmConfig[];
   mcpServers: McpConfig[];
-  prompts: { system: string; language: string };
+  prompts: { system: string; language: string; translate: string };
   skills: SkillConfig[];
   ui: { autoJump: boolean; prewarm: boolean; reviewFirst: boolean };
 }
@@ -20,7 +23,7 @@ declare const __GITLAB_URL__: string; // 构建时写入，见 wxt.config.ts
 const GITLAB_URL = typeof __GITLAB_URL__ === 'string' ? __GITLAB_URL__ : 'https://gitlab.example.com';
 export const DEFAULT_CONFIG: Config = {
   version: 1, gitlab: { baseUrl: GITLAB_URL }, activeLlm: '', llms: [], mcpServers: [],
-  prompts: { system: '', language: 'zh-CN' }, skills: [], ui: { autoJump: true, prewarm: true, reviewFirst: false },
+  prompts: { system: '', language: 'zh-CN', translate: TRANSLATE_PROMPT }, skills: [], ui: { autoJump: true, prewarm: true, reviewFirst: false },
 };
 
 const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -58,7 +61,7 @@ export function normalizeConfig(raw: unknown): Config {
     if (!l.model) throw new Error(`${at} 缺少 model`);
     const c = {
       ...l, id: l.id, name: l.name || l.id, type: 'openai-compatible' as const, baseUrl: httpUrl(l.baseUrl, `${at}.baseUrl`),
-      model: String(l.model), apiKey: String(l.apiKey ?? ''),
+      model: String(l.model), apiKey: String(l.apiKey ?? ''), multimodal: l.multimodal === true,
       contextWindow: positiveInt(l.contextWindow, LLM_DEFAULTS.contextWindow, `${at}.contextWindow`),
       maxOutputTokens: positiveInt(l.maxOutputTokens, LLM_DEFAULTS.maxOutputTokens, `${at}.maxOutputTokens`),
       fullDiffTokens: positiveInt(l.fullDiffTokens, LLM_DEFAULTS.fullDiffTokens, `${at}.fullDiffTokens`, 0),
@@ -79,13 +82,15 @@ export function normalizeConfig(raw: unknown): Config {
     if (typeof s.instructions !== 'string' || !s.instructions.trim()) throw new Error(`${at} 缺少 instructions`);
     return { ...s, id: s.id, name: String(s.name || s.id), description: String(s.description ?? ''), instructions: s.instructions, match: strList(s.match ?? [], `${at}.match`), tools: strList(s.tools ?? [], `${at}.tools`), enabled: s.enabled !== false };
   });
+  const prompts = { ...DEFAULT_CONFIG.prompts, ...raw.prompts };
+  if (typeof prompts.translate !== 'string' || !prompts.translate.trim()) prompts.translate = TRANSLATE_PROMPT;
   uniqueIds(llms, 'llms'); uniqueIds(mcpServers, 'mcpServers'); uniqueIds(skills, 'skills');
   const activeLlm = raw.activeLlm || llms[0]?.id || '';
   if (activeLlm && !llms.some((l) => l.id === activeLlm)) throw new Error('activeLlm 未指向已配置的 LLM');
   return {
     version: 1, gitlab: { baseUrl: httpUrl(raw.gitlab?.baseUrl ?? DEFAULT_CONFIG.gitlab.baseUrl, 'gitlab.baseUrl') },
     activeLlm, llms, mcpServers, skills,
-    prompts: { ...DEFAULT_CONFIG.prompts, ...raw.prompts }, ui: { ...DEFAULT_CONFIG.ui, ...raw.ui },
+    prompts, ui: { ...DEFAULT_CONFIG.ui, ...raw.ui },
   };
 }
 export function parseConfig(text: string): Config {
@@ -139,7 +144,8 @@ export function importConfig(cur: Config, incoming: Config, mode: 'merge' | 'rep
     ...inc,
     activeLlm: cur.activeLlm || inc.activeLlm,
     llms: mergeById(cur.llms, inc.llms), mcpServers: mergeById(cur.mcpServers, inc.mcpServers), skills: mergeById(cur.skills, inc.skills),
-    prompts: inc.prompts.system ? inc.prompts : cur.prompts, ui: cur.llms.length ? cur.ui : inc.ui,
+    // 导入方未改过的默认值，不覆盖本机的修改
+    prompts: { ...(inc.prompts.system ? inc.prompts : cur.prompts), translate: inc.prompts.translate !== TRANSLATE_PROMPT ? inc.prompts.translate : cur.prompts.translate }, ui: cur.llms.length ? cur.ui : inc.ui,
   });
 }
 export function describeImport(cur: Config, incoming: Config): string[] {
@@ -153,6 +159,7 @@ export function describeImport(cur: Config, incoming: Config): string[] {
     ...cmp('LLM', cur.llms, inc.llms, (x) => `（${x.baseUrl}）`), ...cmp('MCP', cur.mcpServers, inc.mcpServers, (x) => `（${x.url}）`),
     ...cmp('SKILL', cur.skills, inc.skills, () => ''),
     ...(inc.prompts.system && inc.prompts.system !== cur.prompts.system ? ['变更 自定义提示词'] : []),
+    ...(inc.prompts.translate !== TRANSLATE_PROMPT && inc.prompts.translate !== cur.prompts.translate ? ['变更 翻译提示词'] : []),
     ...missingSecrets(inc).map((s) => `需要补填密钥：${s}`),
   ];
 }

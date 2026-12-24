@@ -5,7 +5,9 @@ import { TOOL_NAMES } from '../../lib/tools';
 import { Answer, answerText, CopyButton } from './Answer';
 import { Composer } from './Composer';
 import { firstCodeBlock, isHidden, viewState } from '../../lib/review';
+import { Thumbs } from './Images';
 import { Refs } from './Refs';
+import { Translate } from './Translate';
 import { CommentEditor, Findings, Progress } from './Review';
 import { store, type Tab, type Session, type Turn } from './store';
 
@@ -17,7 +19,7 @@ function TurnView({ t, s, busy }: { t: Turn; s: Session; busy: boolean }) {
   const [edit, setEdit] = useState(false);
   return (
     <article className="turn">
-      <div className="q"><span className="chip">{t.scopeLabel}</span>{t.skills?.map((x) => <span className="chip" key={x}>/{x}</span>)}{t.files?.map((x) => <span className="chip" key={x} title={x}>@{x.split('/').pop()}</span>)}{t.title ?? t.question}</div>
+      <div className="q"><span className="chip">{t.scopeLabel}</span>{t.skills?.map((x) => <span className="chip" key={x}>/{x}</span>)}{t.files?.map((x) => <span className="chip" key={x} title={x}>@{x.split('/').pop()}</span>)}{t.title ?? t.question}{t.images && <Thumbs images={t.images} />}</div>
       {stale && <div className="note">该回答基于旧版本代码，可能已过期</div>}
       {t.notice && <div className="note">{t.notice}</div>}
       {t.tools.length > 0 && (
@@ -75,20 +77,23 @@ export function Chat() {
   const llm = store.llm, tab = store.tab, ix = s.index;
   const files = ix.files.filter((f) => !f.noise), done = files.filter((f) => viewState(ix, s.review, f) === 'viewed').length;
   const open = s.review.findings.filter((f) => f.status === 'open' && !isHidden(ix, s.review, f, store.config.ui.reviewFirst)).length;
-  const tabs: [Tab, string][] = [['chat', '对话'], ['findings', `疑点${open ? ` ${open}` : ''}`], ['progress', `进度 ${done}/${files.length}`]];
+  const tabs: [Tab, string][] = [['chat', '对话'], ['findings', `疑点${open ? ` ${open}` : ''}`], ['progress', `进度 ${done}/${files.length}`], ['translate', '翻译']];
+  const folded = !!store.prefs.topCollapsed;
   return (
     <>
-      <div className="status">
+      {!folded && tab !== 'translate' && <div className="status">
         <Coverage s={s} />
         {llm && <span className="dim" title={`上下文上限 ${llm.contextWindow.toLocaleString()} tokens`}>上下文 {Math.max(1, Math.round((store.contextUse(s) / llm.contextWindow) * 100))}%</span>}
         {s.turns.length > 0 && <button className="ghost" onClick={() => store.clear()}>清空</button>}
-      </div>
+      </div>}
       {s.newSha && <div className="banner">MR 有新提交 <button disabled={s.loading || !!s.abort} onClick={() => void store.load(s)}>{s.loading ? '正在更新' : '更新'}</button></div>}
-      <div className="tabs" role="tablist">{tabs.map(([k, n]) => <button key={k} role="tab" aria-selected={tab === k} onClick={() => store.setTab(k)}>{n}</button>)}</div>
+      <div className="tabs" role="tablist">{tabs.map(([k, n]) => <button key={k} role="tab" aria-selected={tab === k} onClick={() => store.setTab(k)}>{n}</button>)}
+        <button className="fold" aria-expanded={!folded} title={folded ? '展开文件统计和参考资料' : '收起文件统计和参考资料'} onClick={() => store.setPrefs({ topCollapsed: !folded })}>{folded ? '▾ 展开' : '▴ 收起'}</button></div>
       {tab === 'findings' && <Findings s={s} />}
       {tab === 'progress' && <Progress s={s} />}
+      {tab === 'translate' && <Translate />}
       <div className="chat" hidden={tab !== 'chat'}>
-      <Refs key={`refs:${s.key}`} s={s} />
+      {!folded && <Refs key={`refs:${s.key}`} s={s} />}
       <div className="turns" ref={list} onScroll={(e) => { const x = e.currentTarget; stick.current = x.scrollHeight - x.scrollTop - x.clientHeight < 40; }}>
         {!s.turns.length && <div className="hint">滚动 MR 页面，下方的提问范围会跟着变化。也可以在页面上选中代码，再点「问副驾驶」。<p><button className="primary" disabled={!store.llm} onClick={() => store.guide()}>生成导读</button></p></div>}
         {s.turns.map((t) => <TurnView key={t.id} t={t} s={s} busy={!!s.abort} />)}

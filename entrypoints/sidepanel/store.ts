@@ -3,7 +3,7 @@ import { extractCitations, type Citation } from '../../lib/citations';
 import { DEFAULT_CONFIG, isPlaceholder, normalizeConfig, parseConfig, serviceOrigins, type Config, type LlmConfig, type McpConfig, type SkillConfig } from '../../lib/config';
 import { attachText, buildMaterial, buildScope, issueKeys, type Material, type Scope } from '../../lib/context';
 import { ApiError, mrPath, parseMrUrl, type ApiGet, type MrRef } from '../../lib/gitlab';
-import { streamChat, type ChatMessage, type Usage } from '../../lib/llm';
+import { streamChat, userContent, type ChatMessage, type Usage } from '../../lib/llm';
 import { bindTools, McpClient, type McpServerState } from '../../lib/mcp';
 import { PORT, type PageEvent, type PageRequest, type PostResult } from '../../lib/messages';
 import { loadHeadSha, loadMr, type IndexedFile, type MrIndex } from '../../lib/mr';
@@ -11,6 +11,7 @@ import { createFetcher } from '../../lib/net';
 import { lineUrl, type JumpResult, type JumpTarget, type Loc } from '../../lib/page';
 import { guidePrompt, ISSUES_PROMPT, REVIEW_FIRST_NOTE } from '../../lib/prompts';
 import { linksIn, readRef, refKey, refMessages, suggestPages, type RefItem, type RefState } from '../../lib/refs';
+import { translateMessages, type Target } from '../../lib/translate';
 import { emptyReview, escapeQuickActions, FINDING_TOOL, findingsText, isHidden, nextUnviewed, notePosition, recordFindings, setViewed, viewState, type Finding, type FindingStatus, type Review } from '../../lib/review';
 import { autoSkills, skillText } from '../../lib/skills';
 import { estimateTokens } from '../../lib/tokens';
@@ -19,13 +20,18 @@ import { runTool, TOOLS } from '../../lib/tools';
 export interface ToolRun { id: string; name: string; label?: string; detail: string; state: 'running' | 'ok' | 'error' }
 /** 等待用户确认的 MCP 调用 */
 export interface Approval { id: string; server: string; tool: string; args: string; decide: (ok: boolean) => void }
-export interface AskOptions { scope?: Scope; noJump?: boolean; title?: string; skills?: SkillConfig[]; files?: IndexedFile[] }
+export interface AskOptions { scope?: Scope; noJump?: boolean; title?: string; skills?: SkillConfig[]; files?: IndexedFile[]; images?: string[] }
 export interface Turn {
   id: string; question: string; scopeLabel: string; scopeText: string; headSha: string;
   answer: string; reasoning: string; tools: ToolRun[]; status: 'running' | 'done' | 'stopped' | 'error';
   error?: string; notice?: string; usage?: Usage; model: string; messages: ChatMessage[]; skills: string[]; files: string[]; noJump?: boolean; title?: string; fromMr?: boolean;
+  /** 粘贴的图片；skipped 表示提问时模型不支持图片，未发给模型 */
+  images?: string[]; imagesSkipped?: boolean;
 }
-export type Tab = 'chat' | 'findings' | 'progress';
+export type Tab = 'chat' | 'findings' | 'progress' | 'translate';
+/** 本机界面习惯，不随配置分享 */
+export interface Prefs { topCollapsed?: boolean; bottomCollapsed?: boolean; translateLlm?: string }
+export interface Translation { source: string; output: string; target: Target; busy: boolean; error?: string }
 export interface Session {
   key: string; ref: MrRef; index?: MrIndex; loading: boolean; error?: string; newSha?: string;
   turns: Turn[]; abort?: AbortController; canReturn: boolean; warm?: string; material?: { key: string; m: Material }; approvals: Approval[];
@@ -51,6 +57,10 @@ class Store {
   update = ''; // 已下载、等待生效的新版本
   private writer = crypto.randomUUID(); // 区分审阅记录是否由本窗口写入
   toast = '';
+  prefs: Prefs = {};
+  translation: Translation = { source: '', output: '', target: 'auto', busy: false };
+  viewer: { images: string[]; index: number } | null = null;
+  private translating?: AbortController;
   focusTick = 0;
 
   private version = 0;
@@ -71,9 +81,38 @@ class Store {
   };
   say(msg: string) { this.toast = msg; this.emit(); setTimeout(() => { if (this.toast === msg) { this.toast = ''; this.emit(); } }, 3500); }
 
+  view(images: string[] | null, index = 0) { this.viewer = images && { images, index }; this.emit(); }
+  setPrefs(p: Partial<Prefs>) { this.prefs = { ...this.prefs, ...p }; this.emit(); void chrome.storage.local.set({ prefs: this.prefs }); }
+
+  // ---- 翻译：独立于 MR 与对话 ----
+  setTranslation(p: Partial<Translation>) { this.translation = { ...this.translation, ...p }; this.emit(); }
+  stopTranslate() { this.translating?.abort(); }
+  async translate() {
+    const { source, target } = this.translation;
+    const llm = this.config.llms.find((l) => l.id === this.prefs.translateLlm) ?? this.llm;
+    if (!source.trim()) return;
+    if (!llm) return this.say('请先配置 LLM');
+    if (isPlaceholder(llm.apiKey)) return this.say(`请先填写 LLM「${llm.name}」的密钥`);
+    this.translating?.abort();
+    const abort = (this.translating = new AbortController());
+    this.setTranslation({ output: '', error: undefined, busy: true });
+    let output = '';
+    try {
+      const messages = translateMessages(this.config.prompts.translate, source, target);
+      const maxTokens = Math.min(llm.maxOutputTokens, llm.contextWindow - totalTokens(messages) - 4096);
+      if (maxTokens < 256) throw new Error('原文过长，超出模型上下文上限');
+      const r = await streamChat(llm, { messages, maxTokens, signal: abort.signal, onDelta: (d) => { if (d.content && abort === this.translating) { output += d.content; this.translation.output = output; this.emitSoon(); } } });
+      if (abort !== this.translating) return;
+      this.setTranslation({ output: r.content, busy: false, error: !r.content ? 'LLM 没有返回内容，请重试' : r.finish === 'length' ? '达到长度上限，译文可能不完整' : undefined });
+    } catch (e) {
+      if (abort === this.translating) this.setTranslation({ busy: false, error: abort.signal.aborted ? undefined : errText(e) });
+    }
+  }
+
   // ---- 启动与标签页跟随 ----
   async init() {
-    const local = await chrome.storage.local.get('config');
+    const local = await chrome.storage.local.get(['config', 'prefs']);
+    this.prefs = (local.prefs as Prefs | undefined) ?? {};
     try { if (local.config) this.config = parseConfig(local.config as string); } catch (e) { this.say(`已保存的配置无法读取：${errText(e)}`); }
     this.ready = true;
     this.syncMcp();
@@ -413,7 +452,7 @@ class Store {
     const skills = [...picked, ...auto];
     const text = [info.text, attachText(files, full), skills.length && `请同时遵循以下团队规范：\n${skillText(skills)}`,
       findingsText(s.review.findings.filter((f) => !isHidden(s.index!, s.review, f, first))), first && info.scope === 'mr' && REVIEW_FIRST_NOTE].filter(Boolean).join('\n\n');
-    void this.run(s, { question: question.trim(), scopeLabel: info.label, scopeText: text, skills: skills.map((x) => x.name), files: files.map((f) => f.path), noJump: o.noJump, title: o.title, fromMr: info.scope === 'mr' });
+    void this.run(s, { question: question.trim(), scopeLabel: info.label, scopeText: text, skills: skills.map((x) => x.name), files: files.map((f) => f.path), noJump: o.noJump, title: o.title, fromMr: info.scope === 'mr', images: o.images });
   }
   guide() { this.ask(guidePrompt(!!this.current?.refs?.length, this.config.ui.reviewFirst), { scope: 'mr', noJump: true, title: '生成导读' }); }
   retry(turn: Turn) {
@@ -425,7 +464,7 @@ class Store {
   stop() { this.current?.abort?.abort(); }
   clear() { const s = this.current; if (!s) return; s.abort?.abort(); s.turns = []; this.persist(s); this.emit(); }
 
-  private async run(s: Session, q: Pick<Turn, 'question' | 'scopeLabel' | 'scopeText' | 'skills' | 'files' | 'noJump' | 'title' | 'fromMr'>) {
+  private async run(s: Session, q: Pick<Turn, 'question' | 'scopeLabel' | 'scopeText' | 'skills' | 'files' | 'noJump' | 'title' | 'fromMr' | 'images'>) {
     const { question, scopeLabel, scopeText, noJump } = q;
     const llm = this.llm, ix = s.index!, material = this.material(s);
     if (!llm || !material) return this.say('请先配置 LLM');
@@ -433,15 +472,27 @@ class Store {
     const abort = (s.abort = new AbortController());
     const started = Date.now(), tabId = this.tabId;
     const turn: Turn = { id: crypto.randomUUID(), question, scopeLabel, scopeText, headSha: ix.headSha, answer: '', reasoning: '', tools: [], status: 'running', model: llm.name, messages: [], skills: q.skills ?? [], files: q.files ?? [], noJump, title: q.title, fromMr: q.fromMr };
+    const images = q.images ?? [];
+    if (images.length) {
+      turn.images = images;
+      if (!llm.multimodal) { turn.imagesSkipped = true; turn.notice = `当前模型不支持图片，已忽略 ${images.length} 张图片`; }
+    }
     const content = `${scopeText}\n\n问题：${question}`;
     // 旧版本代码上的对话不再作为依据，避免行号混淆
-    const past = s.turns.filter((t) => t.headSha === ix.headSha && t.messages.length).map((t) => t.messages);
+    const past = s.turns.filter((t) => t.headSha === ix.headSha && t.messages.length).map((t) => {
+      const [first, ...rest] = t.messages;
+      // 图片只在 turn.images 中保存一份，发送时再附到该轮提问上
+      if (!llm.multimodal || !t.images?.length || t.imagesSkipped || first?.role !== 'user' || typeof first.content !== 'string') return t.messages;
+      return [{ role: 'user' as const, content: userContent(first.content, t.images) }, ...rest];
+    });
+    const asked = userContent(content, llm.multimodal ? images : []);
     s.turns = [...s.turns, turn];
     this.emit();
 
     // 回答完成后再跳：查找过程中的中间文字也可能带引用，过早跳转会跳错
     const autoJump = () => {
-      if (!this.config.ui.autoJump || noJump || (q.fromMr && this.config.ui.reviewFirst) || s !== this.current || tabId !== this.tabId) return;
+      // 只有针对整个 MR 的提问才自动跳转：针对某段代码提问时，用户正看着它，不应把页面带走
+      if (!this.config.ui.autoJump || noJump || !q.fromMr || this.config.ui.reviewFirst || s !== this.current || tabId !== this.tabId) return;
       const c = extractCitations(ix, turn.answer).list.find((x) => x.line);
       if (c) void this.goto(c, started);
     };
@@ -465,10 +516,10 @@ class Store {
       const tools = [...TOOLS, FINDING_TOOL, ...mcp.defs];
       // 工具定义同样占用上下文，先从总量中扣除
       const budget = { ...llm, contextWindow: llm.contextWindow - estimateTokens(JSON.stringify(tools)) };
-      const { history, dropped } = fitHistory(prefix, past, [{ role: 'user', content }], budget);
+      const { history, dropped } = fitHistory(prefix, past, [{ role: 'user', content: asked }], budget);
       if (dropped) turn.notice = [turn.notice, `对话较长，最早的 ${dropped} 轮未带入本次提问`].filter(Boolean).join('；');
       const r = await runAgent({
-        llm: budget, prefix, history, question: content, tools, signal: abort.signal,
+        llm: budget, prefix, history, question: asked, tools, signal: abort.signal,
         exec: async (name, args, id) => {
           if (name === FINDING_TOOL.function.name) {
             const x = recordFindings(ix, s.review, args, !!q.fromMr, () => crypto.randomUUID());
@@ -493,7 +544,7 @@ class Store {
           onUsage: (u) => { turn.usage = { prompt: u.prompt, cached: u.cached, completion: (turn.usage?.completion ?? 0) + u.completion }; },
         },
       });
-      turn.messages = r.messages;
+      turn.messages = [{ role: 'user', content }, ...r.messages.slice(1)];
       turn.status = 'done';
       if (r.truncated) turn.notice = '回答达到长度上限，可能不完整';
       autoJump();
@@ -511,12 +562,18 @@ class Store {
   private persist(s: Session) {
     const key = SESSION_PREFIX + s.key;
     const value = { at: Date.now(), turns: s.turns.filter((t) => t.status !== 'running') };
+    let stripped = 0;
     const write = async (): Promise<void> => {
       try { await chrome.storage.session.set({ [key]: value }); } catch { // 超出配额：丢弃最久未用的会话后重试
         const all = (await chrome.storage.session.get(null)) as Record<string, { at: number }>;
         const old = Object.keys(all).filter((k) => k.startsWith(SESSION_PREFIX) && k !== key).sort((a, b) => all[a]!.at - all[b]!.at)[0];
-        if (!old) return;
-        await chrome.storage.session.remove(old);
+        if (old) await chrome.storage.session.remove(old);
+        else { // 只剩本会话仍超额：从最早的提问开始不再保存图片
+          const i = value.turns.findIndex((t, n) => n >= stripped && t.images?.length);
+          if (i < 0) return;
+          value.turns = value.turns.map((t, n) => (n === i ? { ...t, images: undefined } : t));
+          stripped = i + 1;
+        }
         return write();
       }
     };
@@ -571,6 +628,7 @@ class Store {
   async patch(p: Partial<Config>) {
     this.config = normalizeConfig({ ...this.config, ...p });
     this.syncMcp();
+    this.emit();
     await chrome.storage.local.set({ config: JSON.stringify(this.config) });
     this.emit();
     this.prewarmSoon();

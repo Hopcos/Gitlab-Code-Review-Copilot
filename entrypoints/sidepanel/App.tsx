@@ -1,5 +1,6 @@
 import { useState, useSyncExternalStore } from 'react';
 import { Chat } from './Chat';
+import { Lightbox } from './Images';
 import { Settings } from './Settings';
 import { store } from './store';
 
@@ -30,6 +31,7 @@ export function App() {
         </div>
       )}
       {showSettings ? <Settings first={needSetup} /> : <Chat />}
+      <Lightbox />
       {store.toast && <div className="toast" role="status">{store.toast}</div>}
     </div>
   );

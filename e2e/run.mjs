@@ -93,13 +93,19 @@ async function mockLlm(req, res) {
   for await (const c of req) raw += c;
   const body = JSON.parse(raw);
   llmLog.push({ auth: req.headers.authorization, raw, body });
-  const q = body.messages.findLast((m) => m.role === 'user').content;
+  const last = body.messages.findLast((m) => m.role === 'user').content;
+  const q = Array.isArray(last) ? last[0].text : last;
   const afterTool = body.messages.at(-1).role === 'tool';
   if (q.includes('ERR')) { res.writeHead(500, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: `upstream ${req.headers.authorization}` } })); }
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   const send = (delta, finish) => res.write(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: finish ?? null }] })}\n\n`);
   const end = () => { res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 1234, completion_tokens: 56, prompt_tokens_details: { cached_tokens: 1000 } } })}\n\ndata: [DONE]\n\n`); res.end(); };
   if (body.max_tokens === 1) { send({ content: 'x' }, 'length'); return end(); }
+  if (body.messages[0].content.includes('专业翻译')) {
+    if (q === 'WAIT') { send({ content: '部分' }); return; }
+    send({ content: `**译文** ${q}\n第二行\n\n![远程](https://evil.example/t.png)` }, 'stop'); return end();
+  }
+  if (q.includes('图片颜色')) { send({ content: '看图结果 ![内嵌](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhWpUaQAAAABJRU5ErkJggg==)' }, 'stop'); return end(); }
   if (q.includes('JIRA') && !afterTool) {
     const name = body.tools.map((t) => t.function.name).find((n) => n.includes(q.includes('JIRA-W') ? 'update_issue' : 'get_issue'));
     send({ tool_calls: [{ index: 0, id: `j${llmLog.length}`, type: 'function', function: { name: name ?? 'none', arguments: '{"issueKey":"ABC-1"}' } }] }, 'tool_calls');
@@ -233,8 +239,16 @@ async function interactions(b, iid, scene) {
   // 提问：工具调用 → 引用 → 自动跳转
   await until(async () => (await rowTop(mr, 0, 20)) !== null, '首个文件渲染完成');
   const before = await rowTop(mr, 0, 20);
+  // 针对代码块提问：回答引用了别处，页面也保持不动
+  await send('当前代码有什么问题');
+  await finished(1);
+  await new Promise((r) => setTimeout(r, 500));
+  check((await rowTop(mr, 0, 20)) === before, `针对代码提问后页面不应移动（原 ${before}，现 ${await rowTop(mr, 0, 20)}）`);
+  await panel.getByRole('button', { name: '清空' }).click();
+  await panel.getByRole('button', { name: '整个 MR', exact: true }).click();
   await send('TOOL 哪里有问题');
   await finished(1);
+  await panel.getByRole('button', { name: '整个 MR', exact: true }).click(); // 恢复随页面自动跟随
   check((await last.locator('.steps').first().textContent()).includes('2 步'), '显示两步查找过程');
   await until(async () => inView(await rowTop(mr, 30, 13)), '自动跳到引用行');
   check((await last.locator('.cite').allTextContents()).join('|') === 'Service30.ts:13|Service30.ts:9999 未验证', '引用核对：' + (await last.locator('.cite').allTextContents()).join('|'));
@@ -348,7 +362,7 @@ async function phase2(b) {
   // 图形界面添加 SKILL
   await panel.getByRole('button', { name: '添加 SKILL' }).click();
   await panel.getByLabel('名称').fill('幂等检查');
-  await panel.getByLabel('指令').fill('检查是否会重复提交');
+  await panel.getByLabel('指令', { exact: true }).fill('检查是否会重复提交');
   await panel.getByLabel('自动生效的文件').fill('**/module3/**');
   await panel.getByText('匹配当前 MR 中的 1 个文件').waitFor();
   await panel.locator('.card').getByRole('button', { name: '保存' }).click();
@@ -449,7 +463,7 @@ async function realRefs(b) {
   await panel.locator('.composer, .settings').first().waitFor();
   if (await panel.locator('.settings').count()) await importCfg(panel, realConfig());
   await until(async () => (await panel.locator('.tips .line .ellipsis').allTextContents()).some((x) => x.includes(REAL.docTitle)), '按单号推荐到真实文档', 25_000);
-  await panel.getByRole('button', { name: `添加 ${REAL.issueKey}`, exact: true }).click();
+  await panel.getByRole('button', { name: `添加 ${REAL.issueKey}`, exact: true }).first().click(); // 第一条是 Jira 单；可能另有同名页面
   await panel.getByLabel('添加参考资料').fill(REAL.docUrl);
   await panel.getByLabel('添加参考资料').press('Enter');
   await until(async () => { const t = await panel.locator('.refs .tag').allTextContents(); return t.length === 2 && !t.includes('正在读取'); }, '真实资料读取完成', 30_000);
@@ -563,6 +577,114 @@ async function review(b) {
   check(!errors.length, `页面报错：${errors.join('；')}`);
 }
 
+/** 折叠、问题样式、图片粘贴与查看、翻译。 */
+async function extras(b) {
+  const { panel, errors } = await b.open('309');
+  await importCfg(panel, { ...MOCK, llms: [{ ...MOCK.llms[0], model: 'm4', multimodal: true }, { id: 'text', name: '纯文本', baseUrl: MOCK.llms[0].baseUrl, model: 'm5', apiKey: 'k' }], mcpServers: [] });
+  const box = panel.getByLabel('问题'), turns = (n) => until(async () => (await panel.locator('.turn footer').count()) === n, `第 ${n} 轮回答完成`);
+  const req = (model) => llmLog.findLast((x) => x.body.model === model && x.body.max_tokens !== 1).body;
+  const height = async () => (await panel.locator('.turns').boundingBox()).height;
+  const paste = (colors, text) => panel.evaluate(async ([colors, text]) => {
+    const dt = new DataTransfer();
+    for (const color of colors) {
+      const c = Object.assign(document.createElement('canvas'), { width: 2400, height: 800 }), g = c.getContext('2d');
+      g.fillStyle = color; g.fillRect(0, 0, 2400, 800);
+      dt.items.add(new File([await new Promise((r) => c.toBlob(r, 'image/png'))], `${color}.png`, { type: 'image/png' }));
+    }
+    if (text) dt.setData('text/plain', text);
+    document.querySelector('textarea[aria-label="问题"]').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  }, [colors, text]);
+
+  // 上下折叠：回答区域变大，状态重开后保留
+  await panel.locator('.status').waitFor();
+  const h0 = await height();
+  await panel.getByRole('button', { name: '▴ 收起' }).click();
+  check(!(await panel.locator('.status, .refs').count()) && (await height()) > h0, '收起上方');
+  const h1 = await height();
+  await panel.getByRole('button', { name: '▾ 收起' }).click();
+  check(!(await panel.locator('.quick').count()) && (await height()) > h1, '收起下方');
+  check(await panel.getByRole('button', { name: '发送' }).isVisible(), '收起后仍可发送');
+  await panel.reload();
+  await panel.locator('.composer').waitFor();
+  check(!(await panel.locator('.status, .quick').count()), '折叠状态保留');
+  await panel.getByRole('button', { name: '▾ 展开' }).click();
+  await panel.getByRole('button', { name: '▴ 展开' }).click();
+  await panel.locator('.quick').waitFor();
+
+  // 粘贴图片：缩小、移除、查看
+  await paste(['#ff0000', '#00ff00']);
+  await until(async () => (await panel.locator('.composer .thumb').count()) === 2, '显示两张缩略图');
+  await paste(['#0000ff'], '表格文字');
+  await new Promise((r) => setTimeout(r, 300));
+  check((await panel.locator('.composer .thumb').count()) === 2, '带文字的粘贴不当作图片');
+  await panel.getByRole('button', { name: '移除图片 2' }).click();
+  await panel.getByRole('button', { name: '查看图片 1' }).click();
+  const viewer = panel.getByRole('dialog');
+  await viewer.getByRole('button', { name: '放大' }).click();
+  check((await viewer.getByTitle('恢复适应窗口').textContent()) === '125%', '按钮放大');
+  await panel.keyboard.press('-'); await panel.keyboard.press('-');
+  check((await viewer.getByTitle('恢复适应窗口').textContent()) === '80%', '键盘缩小');
+  await panel.keyboard.press('Escape');
+  await until(async () => !(await viewer.count()), 'Esc 关闭');
+  await box.fill('图片颜色'); await box.press('Enter');
+  await turns(1);
+  const sent = req('m4').messages.findLast((m) => m.role === 'user').content;
+  check(Array.isArray(sent) && sent.length === 2 && sent[0].text.includes('问题：图片颜色') && sent[1].image_url.url.startsWith('data:image/png;base64,'), '图片随问题发给模型');
+  const size = await panel.evaluate((u) => new Promise((r) => { const i = new Image(); i.onload = () => r([i.width, i.height]); i.src = u; }), sent[1].image_url.url);
+  check(size.join('x') === '1568x523', `大图应缩小：${size.join('x')}`);
+  check(!(await panel.locator('.composer .thumb').count()), '发送后清除');
+  // 问题与回答中的图片都能查看；问题有蓝色背景
+  check((await panel.locator('.q').evaluate((e) => getComputedStyle(e).backgroundColor)) === 'rgb(16, 104, 191)', '问题背景为蓝色');
+  check((await panel.locator('.turn .thumb').count()) === 2, '问题和回答中各有一张图');
+  await panel.locator('.turn .md').getByRole('button', { name: '查看图片 1' }).click();
+  await viewer.getByRole('button', { name: '关闭 Esc' }).click();
+  // 追问时历史中仍带图片
+  await box.fill('再看一下'); await box.press('Enter');
+  await turns(2);
+  check(req('m4').messages.filter((m) => Array.isArray(m.content)).length === 1, '历史中保留图片');
+  await shot(panel, 'images');
+  // 切到不支持图片的模型：忽略图片，历史里也不带
+  await panel.getByLabel('当前 LLM').selectOption('text');
+  await paste(['#ff0000']);
+  await panel.getByText('当前模型未勾选「支持图片」').waitFor();
+  await box.fill('换个模型'); await box.press('Enter');
+  await turns(3);
+  check(req('m5').messages.every((m) => typeof m.content === 'string' || m.content === null), '不支持图片的模型只收到文字');
+  check((await panel.locator('.turn').last().textContent()).includes('已忽略 1 张图片'), '提示已忽略');
+
+  // 翻译：自动方向、独立于对话、可换模型、可停止
+  await panel.getByRole('tab', { name: '翻译' }).click();
+  const src = panel.getByLabel('原文'), out = panel.getByRole('region', { name: '译文' });
+  await src.fill('幂等'); await src.press('Control+Enter');
+  await out.getByText('第二行').waitFor();
+  let t = req('m5');
+  check(t.messages.length === 2 && t.messages[1].content === '幂等' && t.messages[0].content.includes('目标语言：English') && !t.tools, '中文译成英文，且不带 MR 内容');
+  check((await out.locator('img').count()) === 0, '译文中的远程图片不加载');
+  await panel.getByLabel('翻译模型').selectOption('mock');
+  await src.fill('idempotent'); await panel.getByRole('button', { name: '翻译', exact: true }).click();
+  await out.getByText('idempotent').waitFor();
+  t = req('m4');
+  check(t.messages[0].content.includes('目标语言：简体中文'), '英文译成中文，使用所选模型');
+  check((await panel.getByLabel('当前 LLM').inputValue()) === 'text', '翻译选模型不影响对话');
+  await shot(panel, 'translate');
+  await src.fill('WAIT'); await src.press('Control+Enter');
+  await out.getByText('部分').waitFor();
+  await panel.getByRole('button', { name: '停止' }).click();
+  await panel.getByRole('button', { name: '翻译', exact: true }).waitFor();
+  await panel.getByRole('tab', { name: '对话' }).click();
+  check((await panel.locator('.turn').count()) === 3, '翻译不进入对话');
+  // 翻译提示词：设置中修改后写入配置，可恢复默认
+  await panel.getByRole('button', { name: '设置' }).click();
+  const prompt = panel.getByLabel(/翻译提示词/);
+  await prompt.fill('专业翻译 自定义 {{target}}');
+  await panel.getByRole('button', { name: '保存翻译提示词' }).click();
+  const stored = () => b.sw.evaluate(async () => JSON.parse((await chrome.storage.local.get('config')).config).prompts.translate);
+  await until(async () => (await stored()) === '专业翻译 自定义 {{target}}', '提示词写入配置');
+  await panel.getByRole('button', { name: '恢复默认' }).click();
+  await until(async () => (await stored()).includes('只有一个单词'), '恢复默认');
+  check(!errors.length, `页面报错：${errors.join('；')}`);
+}
+
 async function realJira(b) {
   const { panel } = await b.open('304');
   await panel.locator('.composer, .settings').first().waitFor();
@@ -598,6 +720,7 @@ async function realFindings(b) {
 async function realLlm(b) {
   const { mr, panel } = await b.open('302');
   await importCfg(panel, realConfig());
+  await panel.getByRole('button', { name: '整个 MR', exact: true }).click();
   await panel.getByLabel('问题').fill('computeSomething(3007) 在哪一行被调用？这个 MR 里 computeSomething 的定义在哪？');
   await panel.getByRole('button', { name: '发送' }).click();
   await until(async () => (await panel.locator('.turn footer').count()) === 1, '真实 LLM 作答', 90_000);
@@ -613,12 +736,13 @@ const results = [];
 const only = process.env.CRC_ONLY; // 只运行名称包含该文字的场景
 const job = async (name, fn) => { if (only && !name.includes(only)) return; try { await fn(); results.push(true); mark(`通过　${name}`); } catch (e) { results.push(false); mark(`失败　${name}：${e.message.split('\n').slice(0, 4).join(' ')}`); } };
 const real = existsSync('crc-config.local.json') && process.env.CRC_REAL !== '0'; // 打包时只跑模拟场景，不受外部服务影响
-const [b1, b2, b3, b4, b5, b6, b7, b8, b9] = await Promise.all([browser('p1'), browser('p2'), browser('p3'), real ? browser('p4') : null, real ? browser('p5') : null, browser('p6'), real ? browser('p7') : null, browser('p8'), real ? browser('p9') : null]);
+const [b1, b2, b3, b4, b5, b6, b7, b8, b9, b10] = await Promise.all([browser('p1'), browser('p2'), browser('p3'), real ? browser('p4') : null, real ? browser('p5') : null, browser('p6'), real ? browser('p7') : null, browser('p8'), real ? browser('p9') : null, browser('p10')]);
 mark('浏览器已启动');
 { const { mr, panel } = await b1.open('200'); await importCfg(panel, MOCK); await panel.close(); await mr.close(); } // 四个场景共用配置，先导入一次
 try {
   await Promise.all([
     job('疑点、进度与评论', () => review(b8)),
+    job('折叠、图片与翻译', () => extras(b10)),
     ...Object.entries(IIDS).filter(([, s]) => s !== 'review').map(([iid, s]) => job(`交互（${s}）`, () => interactions(b1, iid, s))),
     job('设置与分享', () => settings(b2)),
     job('MCP、SKILL 与导读', () => phase2(b3)),
@@ -634,7 +758,7 @@ try {
     check(llmLog.some((x) => x.body.max_tokens === 1), '应发送预热请求');
   });
 } finally {
-  await Promise.all([b1, b2, b3, b4, b5, b6, b7, b8, b9].map((b) => b?.ctx.close()));
+  await Promise.all([b1, b2, b3, b4, b5, b6, b7, b8, b9, b10].map((b) => b?.ctx.close()));
   server.closeAllConnections(); server.close();
   rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });
 }

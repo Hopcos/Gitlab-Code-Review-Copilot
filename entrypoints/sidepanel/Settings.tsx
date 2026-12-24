@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { describeImport, importConfig, isPlaceholder, LLM_DEFAULTS, missingSecrets, newId, parseConfig, redact, type Config, type LlmConfig } from '../../lib/config';
-import { streamChat } from '../../lib/llm';
+import { streamChat, userContent } from '../../lib/llm';
 import { McpSettings } from './McpSettings';
 import { PromptSettings, SkillSettings } from './SkillSettings';
 import { store } from './store';
@@ -29,11 +29,28 @@ function LlmForm({ init, onDone }: { init?: LlmConfig; onDone: () => void }) {
       <Field label="总上下文（tokens，输入与输出合计）">{num('contextWindow')}</Field>
       <Field label="最大输出（tokens）">{num('maxOutputTokens')}</Field>
       <Field label="附上全部 diff 的上限（tokens，0 为始终按需读取）">{num('fullDiffTokens')}</Field>
+      <label className="check"><input type="checkbox" checked={!!v.multimodal} onChange={(e) => set({ ...v, multimodal: e.target.checked })} /> 支持图片（多模态）</label>
       {!init && <p className="dim">长度默认值按 1M 上下文的模型设置，其他模型请核对，填得过大会导致请求报错。</p>}
       {msg && <p className="err" role="alert">{msg}</p>}
       <button className="primary" onClick={() => void save()}>保存</button> <button onClick={onDone}>取消</button>
     </div>
   );
+}
+
+/** 勾选了支持图片时，用一张纯红色图片确认模型确实能识别。 */
+async function testLlm(l: LlmConfig): Promise<string> {
+  const t = performance.now();
+  let images: string[] = [];
+  if (l.multimodal) {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 64;
+    const g = canvas.getContext('2d')!;
+    g.fillStyle = '#ff0000'; g.fillRect(0, 0, 64, 64);
+    images = [canvas.toDataURL('image/png')];
+  }
+  const r = await streamChat(l, { messages: [{ role: 'user', content: userContent(images.length ? '图片是什么颜色？只回答颜色。' : '只回复 OK', images) }], maxTokens: 2000, signal: AbortSignal.timeout(30_000) });
+  const seen = !images.length || /红|red/i.test(r.content);
+  return `连接正常，${Math.round(performance.now() - t)} ms${images.length ? (seen ? '，图片识别正常' : '，但模型没有认出测试图片') : ''}`;
 }
 
 function Stats() {
@@ -126,7 +143,7 @@ export function Settings({ first }: { first: boolean }) {
           <div className="item" key={l.id}>
             <label><input type="radio" name="llm" checked={l.id === c.activeLlm} onChange={() => void store.patch({ activeLlm: l.id })} /> {l.name}</label>
             <span className="dim ellipsis" title={l.baseUrl}>{l.model}</span>
-            <button className="ghost" onClick={() => void test(l.id, async () => { const t = performance.now(); await streamChat(l, { messages: [{ role: 'user', content: '只回复 OK' }], maxTokens: 200, signal: AbortSignal.timeout(30_000) }); return `连接正常，${Math.round(performance.now() - t)} ms`; })}>测试</button>
+            <button className="ghost" onClick={() => void test(l.id, () => testLlm(l))}>测试</button>
             <button className="ghost" onClick={() => setEdit(l.id)}>编辑</button>
             <button className="ghost" onClick={() => { if (confirm(`删除 LLM「${l.name}」？`)) { const llms = c.llms.filter((x) => x !== l); void store.patch({ llms, activeLlm: l.id === c.activeLlm ? llms[0]?.id ?? '' : c.activeLlm }); } }}>删除</button>
             {tests[l.id] && <small>{tests[l.id]}</small>}
@@ -140,7 +157,7 @@ export function Settings({ first }: { first: boolean }) {
         <PromptSettings />
         <section>
           <h2>行为</h2>
-          <label className="check"><input type="checkbox" checked={c.ui.autoJump} onChange={(e) => void store.patch({ ui: { ...c.ui, autoJump: e.target.checked } })} /> 提问后自动跳到最相关的代码</label>
+          <label className="check"><input type="checkbox" checked={c.ui.autoJump} onChange={(e) => void store.patch({ ui: { ...c.ui, autoJump: e.target.checked } })} /> 针对整个 MR 提问后，自动跳到最相关的代码</label>
           <label className="check"><input type="checkbox" checked={c.ui.prewarm} onChange={(e) => void store.patch({ ui: { ...c.ui, prewarm: e.target.checked } })} /> 打开 MR 后预热，缩短首次提问的等待</label>
           <label className="check"><input type="checkbox" checked={c.ui.reviewFirst} onChange={(e) => void store.patch({ ui: { ...c.ui, reviewFirst: e.target.checked } })} /> 先人后 AI：检查整个 MR 得到的疑点，看完对应文件后才显示</label>
           <Stats />

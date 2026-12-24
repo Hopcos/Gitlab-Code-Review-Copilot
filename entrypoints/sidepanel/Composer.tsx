@@ -5,6 +5,7 @@ import { findMenu } from '../../lib/menu';
 import type { IndexedFile } from '../../lib/mr';
 import { COMPARE_PROMPT } from '../../lib/prompts';
 import { viewState } from '../../lib/review';
+import { readImage, Thumbs } from './Images';
 import { store, type Session } from './store';
 
 const QUICK: { name: string; q: string }[] = [
@@ -15,11 +16,13 @@ const QUICK: { name: string; q: string }[] = [
   { name: '起草评论', q: '针对这段改动中最值得提出的一个问题，起草一条 Code Review 评论。语气友好、具体、可执行。把评论正文放在一个代码块中，方便我复制；如果没有值得提的问题就直说。' },
 ];
 const base = (p: string) => p.split('/').pop()!;
+const MAX_IMAGES = 6, IMAGE_ONLY = '请结合图片回答。';
 
 export function Composer({ s }: { s: Session }) {
   const [text, setText] = useState('');
   const [skills, setSkills] = useState<SkillConfig[]>([]);
   const [files, setFiles] = useState<IndexedFile[]>([]);
+  const [images, setImages] = useState<string[]>([]);
   const [caret, setCaret] = useState(0);
   const [active, setActive] = useState(0);
   const [closed, setClosed] = useState(false);
@@ -58,9 +61,18 @@ export function Composer({ s }: { s: Session }) {
     box.current?.focus();
   };
 
-  const clear = () => { setText(''); setSkills([]); setFiles([]); setCaret(0); };
-  const send = () => { if (busy || !text.trim()) return; store.ask(text, { skills, files }); clear(); };
-  const quick = (q: string) => { store.ask(q, { skills, files }); setSkills([]); setFiles([]); };
+  const clear = () => { setText(''); setSkills([]); setFiles([]); setImages([]); setCaret(0); };
+  const ready = !!text.trim() || images.length > 0;
+  const send = () => { if (busy || !ready || !store.llm) return; store.ask(text.trim() || IMAGE_ONLY, { skills, files, images }); clear(); };
+  const quick = (q: string) => { store.ask(q, { skills, files, images }); setSkills([]); setFiles([]); setImages([]); };
+  const addImages = async (list: Blob[]) => {
+    try {
+      const read = await Promise.all(list.slice(0, MAX_IMAGES).map(readImage));
+      setImages((cur) => { if (cur.length + read.length > MAX_IMAGES) store.say(`每次最多 ${MAX_IMAGES} 张图片`); return [...cur, ...read].slice(0, MAX_IMAGES); });
+    } catch { store.say('图片无法读取'); }
+  };
+  const folded = !!store.prefs.bottomCollapsed;
+  const action = busy ? <button className="primary" onClick={() => store.stop()}>停止</button> : <button className="primary" disabled={!ready} onClick={send}>发送</button>;
   const avail = (k: Scope) => k === 'mr' || (k === 'selection' ? !!loc?.selection : !!loc);
   return (
     <div className="composer">
@@ -68,7 +80,10 @@ export function Composer({ s }: { s: Session }) {
         {(Object.keys(SCOPE_NAMES) as Scope[]).filter((k) => k !== 'selection' || avail(k)).map((k) => (
           <button key={k} className="scope" aria-pressed={scope === k} disabled={!avail(k)} onClick={() => { store.scopeMode = store.scopeMode === k ? 'auto' : k; store.emit(); }}>{SCOPE_NAMES[k]}</button>
         ))}
-        {loc && scope !== 'mr' && <button className="scope pin" aria-pressed={!!store.pinned} title="固定后，滚动页面不会改变提问范围" onClick={() => { store.pinned = store.pinned ? null : store.loc; store.emit(); }}>{store.pinned ? '已固定' : '固定'}</button>}
+        <span className="end">
+          {loc && scope !== 'mr' && <button className="scope" aria-pressed={!!store.pinned} title="固定后，滚动页面不会改变提问范围" onClick={() => { store.pinned = store.pinned ? null : store.loc; store.emit(); }}>{store.pinned ? '已固定' : '固定'}</button>}
+          <button className="fold" aria-expanded={!folded} title={folded ? '展开快捷按钮' : '收起快捷按钮'} onClick={() => store.setPrefs({ bottomCollapsed: !folded })}>{folded ? '▴ 展开' : '▾ 收起'}</button>
+        </span>
       </div>
       <div className="line">
         <div className="where ellipsis" title={info?.label}>{scope === 'mr' ? '针对整个 MR 提问' : info?.label}</div>
@@ -81,6 +96,10 @@ export function Composer({ s }: { s: Session }) {
           {auto.map((x) => <span key={x.id} className="pick auto" title={`${x.description}\n按文件路径自动生效，可在设置中关闭`}>自动：{x.name}</span>)}
         </div>
       )}
+      {images.length > 0 && <>
+        <Thumbs images={images} onRemove={(i) => setImages(images.filter((_, n) => n !== i))} />
+        {!store.llm?.multimodal && <div className="err small">当前模型未勾选「支持图片」，发送时将忽略图片。</div>}
+      </>}
       <div className="input">
         {menu && (items.length > 0 || menu.kind === '/') && (
           <ul className="menu" role="listbox" id="crc-menu" aria-label={menu.kind === '/' ? 'SKILL' : '文件'}>
@@ -91,9 +110,16 @@ export function Composer({ s }: { s: Session }) {
             {!items.length && <li className="dim">{store.config.skills.length ? '没有匹配的 SKILL' : '还没有 SKILL，可在设置中添加'}</li>}
           </ul>
         )}
-        <textarea ref={box} rows={2} value={text} placeholder="输入问题，/ 选择 SKILL，@ 选择文件" aria-label="问题" title="Enter 发送，Shift+Enter 换行"
+        <textarea ref={box} rows={2} value={text} placeholder="输入问题，/ 选择 SKILL，@ 选择文件，可粘贴图片" aria-label="问题" title="Enter 发送，Shift+Enter 换行"
           aria-expanded={!!menu && items.length > 0} aria-controls="crc-menu" aria-activedescendant={menu && items.length ? `crc-opt-${at}` : undefined}
           onChange={(e) => { setText(e.target.value); setCaret(e.target.selectionStart); setClosed(false); setActive(0); }}
+          onPaste={(e) => {
+            const pasted = [...e.clipboardData.files].filter((f) => f.type.startsWith('image/'));
+            // 从表格等处复制时同时带有文字和截图，以文字为准
+            if (!pasted.length || e.clipboardData.getData('text/plain')) return;
+            e.preventDefault();
+            void addImages(pasted);
+          }}
           onSelect={(e) => setCaret(e.currentTarget.selectionStart)} onBlur={() => setClosed(true)} onFocus={() => setClosed(false)}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -105,15 +131,16 @@ export function Composer({ s }: { s: Session }) {
             if (menu && e.key === 'Escape') { e.preventDefault(); return setClosed(true); }
             if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
           }} />
+        {folded && action}
       </div>
-      <div className="bar">
+      {!folded && <div className="bar">
         <div className="quick">
           {QUICK.map((q) => <button key={q.name} disabled={busy} onClick={() => quick(q.q)}>{q.name}</button>)}
           <button disabled={busy} title="说明改动意图、建议阅读顺序和重点" onClick={() => store.guide()}>生成导读</button>
           {!!s.refs?.length && <button disabled={busy} title="逐条核对参考资料中的要求" onClick={() => store.ask(COMPARE_PROMPT, { scope: 'mr', noJump: true, title: '需求对照' })}>需求对照</button>}
         </div>
-        {busy ? <button className="primary" onClick={() => store.stop()}>停止</button> : <button className="primary" disabled={!text.trim()} onClick={send}>发送</button>}
-      </div>
+        {action}
+      </div>}
     </div>
   );
 }

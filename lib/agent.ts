@@ -1,10 +1,12 @@
 import type { LlmConfig } from './config';
-import { streamChat, type ChatMessage, type ToolDef, type Usage } from './llm';
+import { streamChat, type ChatMessage, type ContentPart, type ToolDef, type Usage } from './llm';
 import { estimateTokens } from './tokens';
 
 export const MAX_ROUNDS = 12;
 const MARGIN = 4096;
-const size = (m: ChatMessage) => estimateTokens((m.content ?? '') + ('tool_calls' in m && m.tool_calls ? JSON.stringify(m.tool_calls) : '')) + 8;
+const IMAGE_TOKENS = 1600; // 按长边约 1500 像素的图片估计
+const contentTokens = (c: ChatMessage['content']) => (Array.isArray(c) ? c.reduce((n, p) => n + (p.type === 'text' ? estimateTokens(p.text) : IMAGE_TOKENS), 0) : estimateTokens(c ?? ''));
+const size = (m: ChatMessage) => contentTokens(m.content) + estimateTokens('tool_calls' in m && m.tool_calls ? JSON.stringify(m.tool_calls) : '') + 8;
 export const totalTokens = (ms: ChatMessage[]) => ms.reduce((n, m) => n + size(m), 0);
 
 /** 接近上下文上限时，从最早的一轮开始丢弃历史；固定前缀与当前轮始终保留。 */
@@ -23,7 +25,7 @@ export interface AgentEvents {
   onUsage: (u: Usage) => void;
 }
 export interface AgentInput {
-  llm: LlmConfig; prefix: ChatMessage[]; history: ChatMessage[]; question: string; tools: ToolDef[];
+  llm: LlmConfig; prefix: ChatMessage[]; history: ChatMessage[]; question: string | ContentPart[]; tools: ToolDef[];
   exec: (name: string, args: Record<string, unknown>, id: string) => Promise<string>; signal: AbortSignal; on: AgentEvents;
 }
 
