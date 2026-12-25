@@ -160,6 +160,8 @@ export function Settings({ first }: { first: boolean }) {
           <label className="check"><input type="checkbox" checked={c.ui.autoJump} onChange={(e) => void store.patch({ ui: { ...c.ui, autoJump: e.target.checked } })} /> 针对整个 MR 提问后，自动跳到最相关的代码</label>
           <label className="check"><input type="checkbox" checked={c.ui.prewarm} onChange={(e) => void store.patch({ ui: { ...c.ui, prewarm: e.target.checked } })} /> 打开 MR 后预热，缩短首次提问的等待</label>
           <label className="check"><input type="checkbox" checked={c.ui.reviewFirst} onChange={(e) => void store.patch({ ui: { ...c.ui, reviewFirst: e.target.checked } })} /> 先人后 AI：检查整个 MR 得到的疑点，看完对应文件后才显示</label>
+          <label className="field"><span>单次提问最多查找轮数（越大越能查全，耗时和用量也越多）</span>
+            <input type="number" min={1} step={1} key={c.ui.maxRounds} defaultValue={c.ui.maxRounds} onBlur={(e) => { const n = Number(e.target.value); if (Number.isInteger(n) && n >= 1) { if (n !== c.ui.maxRounds) void store.patch({ ui: { ...c.ui, maxRounds: n } }); } else e.target.value = String(c.ui.maxRounds); }} /></label>
           <Stats />
         </section>
         <Share />

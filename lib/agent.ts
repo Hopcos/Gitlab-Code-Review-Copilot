@@ -2,8 +2,10 @@ import type { LlmConfig } from './config';
 import { streamChat, type ChatMessage, type ContentPart, type ToolDef, type Usage } from './llm';
 import { estimateTokens } from './tokens';
 
-export const MAX_ROUNDS = 12;
 const MARGIN = 4096;
+const LOW_ROOM = 32_000; // 剩余上下文低于此值时不再继续查找
+/** 只发给模型、不进入对话记录。实测仅靠 tool_choice 拦不住模型继续查找，须同时明确说明。 */
+export const FINAL_NOTE = '查找次数已用完，现在不能再调用任何工具。请只依据已经读到的内容直接回答上面的问题，并说明哪些部分没能确认。';
 const IMAGE_TOKENS = 1600; // 按长边约 1500 像素的图片估计
 const contentTokens = (c: ChatMessage['content']) => (Array.isArray(c) ? c.reduce((n, p) => n + (p.type === 'text' ? estimateTokens(p.text) : IMAGE_TOKENS), 0) : estimateTokens(c ?? ''));
 const size = (m: ChatMessage) => contentTokens(m.content) + estimateTokens('tool_calls' in m && m.tool_calls ? JSON.stringify(m.tool_calls) : '') + 8;
@@ -25,24 +27,33 @@ export interface AgentEvents {
   onUsage: (u: Usage) => void;
 }
 export interface AgentInput {
-  llm: LlmConfig; prefix: ChatMessage[]; history: ChatMessage[]; question: string | ContentPart[]; tools: ToolDef[];
+  llm: LlmConfig; prefix: ChatMessage[]; history: ChatMessage[]; question: string | ContentPart[]; tools: ToolDef[]; maxRounds: number;
   exec: (name: string, args: Record<string, unknown>, id: string) => Promise<string>; signal: AbortSignal; on: AgentEvents;
 }
 
-/** 返回本轮新增的消息，供后续轮次使用；truncated 表示输出被长度上限截断。 */
-export async function runAgent(a: AgentInput): Promise<{ messages: ChatMessage[]; truncated: boolean }> {
+/** 返回本轮新增的消息，供后续轮次使用；truncated 表示输出被长度上限截断，limited 表示查找被上限中止。 */
+export async function runAgent(a: AgentInput): Promise<{ messages: ChatMessage[]; truncated: boolean; limited: boolean }> {
   const own: ChatMessage[] = [{ role: 'user', content: a.question }];
+  let retried = false;
   for (let round = 1; ; round++) {
     const messages = [...a.prefix, ...a.history, ...own];
-    const maxTokens = Math.min(a.llm.maxOutputTokens, a.llm.contextWindow - totalTokens(messages) - MARGIN);
+    const room = a.llm.contextWindow - totalTokens(messages) - MARGIN;
+    const final = round > a.maxRounds || (round > 1 && room < Math.min(LOW_ROOM, a.llm.contextWindow / 8));
+    const maxTokens = Math.min(a.llm.maxOutputTokens, room);
     if (maxTokens < 1024) throw new Error('内容已超出模型上下文上限，请新建对话或缩小范围');
     a.on.onRound();
-    const r = await streamChat(a.llm, { messages, tools: a.tools, maxTokens, signal: a.signal, onDelta: a.on.onDelta });
+    // 收尾时仍带工具定义，以免前缀缓存失效
+    const r = await streamChat(a.llm, { messages: final ? [...messages, { role: 'user', content: FINAL_NOTE }] : messages, tools: a.tools, ...(final && a.tools.length && { toolChoice: 'none' as const }), maxTokens, signal: a.signal, onDelta: a.on.onDelta });
     if (r.usage) a.on.onUsage(r.usage);
-    if (!r.toolCalls.length || round > MAX_ROUNDS) {
-      if (!r.content) throw new Error(r.toolCalls.length ? '查找次数过多仍未得出结论，请缩小问题范围' : 'LLM 没有返回内容，请重试');
-      own.push({ role: 'assistant', content: r.content });
-      return { messages: own, truncated: r.finish === 'length' };
+    if (!r.toolCalls.length || final) {
+      if (r.content) {
+        own.push({ role: 'assistant', content: r.content });
+        return { messages: own, truncated: r.finish === 'length', limited: final };
+      }
+      if (!final) throw new Error('LLM 没有返回内容，请重试');
+      if (retried) throw new Error('查找次数过多仍未得出结论，请缩小问题范围');
+      retried = true; // 模型没有理会收尾要求，再要一次
+      continue;
     }
     own.push({ role: 'assistant', content: r.content || null, tool_calls: r.toolCalls });
     const results = await Promise.all(r.toolCalls.map(async (c) => {
@@ -58,6 +69,6 @@ export async function runAgent(a: AgentInput): Promise<{ messages: ChatMessage[]
       return out;
     }));
     a.signal.throwIfAborted();
-    r.toolCalls.forEach((c, i) => own.push({ role: 'tool', tool_call_id: c.id, content: results[i]! + (round === MAX_ROUNDS && i === results.length - 1 ? '\n\n（已达到工具调用上限，请基于已有信息直接作答，并说明未能确认的部分。）' : '') }));
+    r.toolCalls.forEach((c, i) => own.push({ role: 'tool', tool_call_id: c.id, content: results[i]! }));
   }
 }

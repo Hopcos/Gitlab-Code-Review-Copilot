@@ -399,6 +399,8 @@ class Store {
     if (old.length) await chrome.storage.local.remove(old);
   }
   markFinding(s: Session, id: string, status: FindingStatus) { this.setReview(s, { ...s.review, findings: s.review.findings.map((f) => (f.id === id ? { ...f, status } : f)) }); }
+  /** 只清疑点，审阅进度和对话保留。 */
+  clearFindings(s: Session) { this.setReview(s, { ...s.review, findings: [] }); }
   findIssues() { this.ask(ISSUES_PROMPT, { scope: 'mr', noJump: true, title: '检查整个 MR' }); }
   /** 仅统计本机记录，不上传。 */
   async stats(): Promise<Record<FindingStatus, number>> {
@@ -620,7 +622,7 @@ class Store {
       if (dropped) turn.notice = [turn.notice, `对话较长，最早的 ${dropped} 轮未带入本次提问`].filter(Boolean).join('；');
       const sawPage = [...earlier.slice(dropped), turn].some((t) => t.page);
       const r = await runAgent({
-        llm: budget, prefix, history, question: built.asked, tools, signal: abort.signal,
+        llm: budget, prefix, history, question: built.asked, maxRounds: this.config.ui.maxRounds, tools, signal: abort.signal,
         exec: async (name, args, id) => {
           if (ix && name === FINDING_TOOL.function.name) {
             const x = recordFindings(ix, s.review, args, !!q.fromMr, () => crypto.randomUUID());
@@ -648,6 +650,7 @@ class Store {
       });
       turn.messages = [{ role: 'user', content: ask() }, ...r.messages.slice(1)];
       turn.status = 'done';
+      if (r.limited) turn.notice = [turn.notice, '查找次数已到上限，以下回答只依据已查到的内容'].filter(Boolean).join('；');
       if (r.truncated) turn.notice = '回答达到长度上限，可能不完整';
       autoJump();
     } catch (e) {

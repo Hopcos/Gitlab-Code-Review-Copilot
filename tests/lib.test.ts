@@ -5,7 +5,7 @@ import { getAll, getDiffs, parseMrUrl, type ApiGet } from '../lib/gitlab';
 import { describeImport, importConfig, missingSecrets, parseConfig, redact } from '../lib/config';
 import { extractCitations, plainCitations } from '../lib/citations';
 import { buildMaterial, buildScope } from '../lib/context';
-import { fitHistory, MAX_ROUNDS, runAgent } from '../lib/agent';
+import { FINAL_NOTE, fitHistory, runAgent } from '../lib/agent';
 import type { ChatMessage } from '../lib/llm';
 import { loadMr } from '../lib/mr';
 import { runTool, TOOLS } from '../lib/tools';
@@ -156,7 +156,7 @@ describe('对话循环', () => {
   const sse = (...d: object[]) => new Response(d.map((x) => `data: ${JSON.stringify(x)}\n\n`).join('') + 'data: [DONE]\n\n');
   const call = (id: string) => sse({ choices: [{ delta: { tool_calls: [{ index: 0, id, function: { name: 'search_diff', arguments: '{"que' } }] } }] }, { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: 'ry":"x"}' } }] }, finish_reason: 'tool_calls' }] });
   const text = (s: string) => sse({ choices: [{ delta: { content: s }, finish_reason: 'stop' }] });
-  const run = (exec = async () => 'R', signal = new AbortController().signal) => runAgent({ llm, prefix: [{ role: 'system', content: 'S' }], history: [], question: 'Q', tools: TOOLS, exec, signal, on: { onDelta() {}, onRound() {}, onTool() {}, onUsage() {} } });
+  const run = (exec = async () => 'R', signal = new AbortController().signal) => runAgent({ llm, prefix: [{ role: 'system', content: 'S' }], history: [], question: 'Q', tools: TOOLS, maxRounds: 3, exec, signal, on: { onDelta() {}, onRound() {}, onTool() {}, onUsage() {} } });
 
   it('执行工具后作答，工具出错也能继续', async () => {
     const f = vi.fn().mockResolvedValueOnce(call('1')).mockResolvedValueOnce(text('答'));
@@ -166,11 +166,24 @@ describe('对话循环', () => {
     expect(r.messages[2]!.content).toBe('错误：断网');
     expect(JSON.parse(f.mock.calls[1]![1].body).messages).toHaveLength(4);
   });
-  it('工具调用有上限', async () => {
+  const sent = (f: ReturnType<typeof vi.fn>, i: number) => JSON.parse((f.mock.calls[i] as any)[1].body);
+  it('到达轮数上限后要求直接作答', async () => {
+    const f = vi.fn().mockImplementation(async () => (f.mock.calls.length > 3 ? text('答') : call('x')));
+    vi.stubGlobal('fetch', f);
+    const r = await run();
+    expect(r.limited).toBe(true);
+    expect(f).toHaveBeenCalledTimes(4);
+    expect(sent(f, 2).tool_choice).toBeUndefined();
+    expect(sent(f, 3)).toMatchObject({ tool_choice: 'none' });
+    expect(sent(f, 3).tools.length).toBeGreaterThan(0);
+    expect(sent(f, 3).messages.at(-1)).toEqual({ role: 'user', content: FINAL_NOTE });
+    expect(JSON.stringify(r.messages)).not.toContain('查找次数已用完');
+  });
+  it('收尾时仍只要工具：再要一次，仍不行则报错', async () => {
     const f = vi.fn(async () => call('x'));
     vi.stubGlobal('fetch', f);
     await expect(run()).rejects.toThrow('次数过多');
-    expect(f).toHaveBeenCalledTimes(MAX_ROUNDS + 1);
+    expect(f).toHaveBeenCalledTimes(5);
   });
   it('错误信息中的密钥会被去除', async () => {
     vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ error: { message: `bad ${KEY}` } }), { status: 401 }));

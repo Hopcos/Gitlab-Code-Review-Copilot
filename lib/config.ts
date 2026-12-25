@@ -16,7 +16,8 @@ export interface Config {
   /** system 用于 MR 审阅，chat 用于通用会话，均追加在内置提示词之后 */
   prompts: { system: string; chat: string; language: string; translate: string };
   skills: SkillConfig[];
-  ui: { autoJump: boolean; prewarm: boolean; reviewFirst: boolean };
+  /** maxRounds：单次提问最多连续调用工具的轮数 */
+  ui: { autoJump: boolean; prewarm: boolean; reviewFirst: boolean; maxRounds: number };
 }
 
 export const LLM_DEFAULTS = { contextWindow: 1_048_576, maxOutputTokens: 393_216, fullDiffTokens: 200_000 };
@@ -24,7 +25,7 @@ declare const __GITLAB_URL__: string; // 构建时写入，见 wxt.config.ts
 const GITLAB_URL = typeof __GITLAB_URL__ === 'string' ? __GITLAB_URL__ : 'https://gitlab.example.com';
 export const DEFAULT_CONFIG: Config = {
   version: 1, gitlab: { baseUrl: GITLAB_URL }, activeLlm: '', llms: [], mcpServers: [],
-  prompts: { system: '', chat: '', language: 'zh-CN', translate: TRANSLATE_PROMPT }, skills: [], ui: { autoJump: true, prewarm: true, reviewFirst: false },
+  prompts: { system: '', chat: '', language: 'zh-CN', translate: TRANSLATE_PROMPT }, skills: [], ui: { autoJump: true, prewarm: true, reviewFirst: false, maxRounds: 50 },
 };
 
 const isObj = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -92,7 +93,7 @@ export function normalizeConfig(raw: unknown): Config {
   return {
     version: 1, gitlab: { baseUrl: httpUrl(raw.gitlab?.baseUrl ?? DEFAULT_CONFIG.gitlab.baseUrl, 'gitlab.baseUrl') },
     activeLlm, llms, mcpServers, skills,
-    prompts, ui: { ...DEFAULT_CONFIG.ui, ...raw.ui },
+    prompts, ui: { ...DEFAULT_CONFIG.ui, ...raw.ui, maxRounds: positiveInt(raw.ui?.maxRounds, DEFAULT_CONFIG.ui.maxRounds, 'ui.maxRounds') },
   };
 }
 export function parseConfig(text: string): Config {

@@ -222,8 +222,13 @@ async function browser(name) {
   };
   return { ctx, sw, open };
 }
-/** 本机的真实 LLM 与 MCP 配置；GitLab 仍用模拟地址。 */
-const realConfig = () => ({ ...JSON.parse(readFileSync('crc-config.local.json', 'utf8')), gitlab: { baseUrl: 'https://gitlab.example.com' } });
+/** 本机的真实 LLM 与 MCP 配置；GitLab 仍用模拟地址。只保留构建时已授权的服务，否则授权弹窗会卡住自动化。 */
+const realConfig = () => {
+  const c = JSON.parse(readFileSync('crc-config.local.json', 'utf8'));
+  const host = (u) => new URL(u).hostname, allowed = new Set(siteFor('test').serviceUrls.map(host));
+  const llms = c.llms.filter((l) => allowed.has(host(l.baseUrl)));
+  return { ...c, llms, activeLlm: llms.some((l) => l.id === c.activeLlm) ? c.activeLlm : llms[0]?.id ?? '', mcpServers: (c.mcpServers ?? []).filter((m) => allowed.has(host(m.url))), gitlab: { baseUrl: 'https://gitlab.example.com' } };
+};
 const importCfg = async (panel, cfg) => { await panel.getByLabel('配置 JSON').first().fill(JSON.stringify(cfg)); await panel.getByRole('button', { name: '导入', exact: true }).click(); await panel.locator('.composer').waitFor(); };
 const shot = (panel, name) => process.env.CRC_SHOTS && panel.screenshot({ path: join(process.env.CRC_SHOTS, `${name}.png`) });
 const rowTop = (mr, i, n) => mr.evaluate(([h, n]) => { const f = document.getElementById(h); const e = f?.querySelector(`[data-position="new"] [data-line-number="${n}"]`)?.closest('tr') ?? document.querySelector(`[id^="${h}_"][id$="_${n}"]`); return e?.checkVisibility() ? Math.round(e.getBoundingClientRect().top) : null; }, [sha(F(i)), n]);
@@ -583,6 +588,25 @@ async function review(b) {
   check((await item('疑点13').locator('.cite').first().textContent()) === 'Service30.ts:14', '按内容重新定位：' + (await item('疑点13').locator('.cite').first().textContent()));
   await panel.getByRole('button', { name: '设置' }).click();
   await panel.getByText('确认 1，误报 1').waitFor();
+  // 清除疑点：取消则保留；确认后清空，进度不变，重开仍为空
+  await panel.getByRole('button', { name: '返回' }).click();
+  const progress = await tab('进度').textContent();
+  await tab('疑点').click();
+  const count = await panel.locator('.finding').count();
+  let asked = '';
+  panel.once('dialog', (d) => { asked = d.message(); void d.dismiss(); });
+  await panel.getByRole('button', { name: '清除疑点' }).click();
+  check(count > 0 && (await panel.locator('.finding').count()) === count, '取消后疑点保留');
+  check(asked.includes('全部 2 条疑点') && asked.includes('2 条你的判断和 1 条评论记录'), `确认提示：${asked}`);
+  panel.once('dialog', (d) => void d.accept());
+  await panel.getByRole('button', { name: '清除疑点' }).click();
+  await panel.getByRole('button', { name: '检查整个 MR' }).waitFor();
+  await tabText('疑点', '疑点');
+  check((await tab('进度').textContent()) === progress, '审阅进度不受影响');
+  await panel.reload();
+  await tab('疑点').click();
+  await panel.getByRole('button', { name: '检查整个 MR' }).waitFor();
+  check(!(await panel.locator('.finding').count()), '重开后仍为空');
   check(!errors.length, `页面报错：${errors.join('；')}`);
 }
 
@@ -791,6 +815,16 @@ async function webChat(b) {
   await ask('补充要求生效吗', 1);
   const system = req().messages[0].content;
   check(system.includes('研发团队的助手') && system.endsWith('补充要求：\n回答不超过一句'), `补充要求应附在内置提示词之后：${system}`);
+  // 查找轮数：默认 50，可修改；到上限后要求直接作答并提示
+  await panel.getByRole('button', { name: '设置' }).click();
+  const rounds = panel.getByLabel(/单次提问最多查找轮数/);
+  check((await rounds.inputValue()) === '50', '默认 50 轮');
+  await rounds.fill('1'); await rounds.blur();
+  await panel.getByRole('button', { name: '返回' }).click();
+  await ask('再查一下 JIRA', 2);
+  const last = req();
+  check(last.tool_choice === 'none' && last.messages.at(-1).content.includes('查找次数已用完'), '到上限后要求直接作答');
+  check((await panel.locator('.turn').last().textContent()).includes('查找次数已到上限'), '回答上注明到达上限');
   check(!errors.length, `页面报错：${errors.join('；')}`);
 }
 

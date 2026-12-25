@@ -1,6 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { extractCitations } from '../../lib/citations';
-import { MAX_ROUNDS } from '../../lib/agent';
 import { TOOL_NAMES } from '../../lib/tools';
 import { Answer, answerText, CopyButton, Md } from './Answer';
 import { Composer } from './Composer';
@@ -68,7 +67,7 @@ function Coverage({ s }: { s: Session }) {
     <details className="cover">
       <summary>{ix.files.length} 个文件，{m.full ? `已附上 ${m.included} 个文件的全部 diff` : 'diff 较大，由 AI 按需读取'}{m.omitted.length > 0 && `，${m.omitted.length} 个未附`}</summary>
       {m.omitted.length > 0 && <><p>以下文件为锁文件、生成代码，或 GitLab 未提供 diff，AI 默认看不到其内容：</p><ul>{m.omitted.map((p) => <li key={p}>{p}</li>)}</ul></>}
-      <p>提问时 AI 最多连续查找 {MAX_ROUNDS} 轮代码。</p>
+      <p>提问时 AI 最多连续查找 {store.config.ui.maxRounds} 轮代码。</p>
     </details>
   );
 }

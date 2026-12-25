@@ -12,7 +12,7 @@ export interface ToolDef { type: 'function'; function: { name: string; descripti
 export interface Usage { prompt: number; completion: number; cached: number }
 export interface ChatResult { content: string; toolCalls: ToolCall[]; usage?: Usage; finish?: string }
 export interface ChatRequest {
-  messages: ChatMessage[]; tools?: ToolDef[]; maxTokens: number; signal: AbortSignal;
+  messages: ChatMessage[]; tools?: ToolDef[]; toolChoice?: 'none'; maxTokens: number; signal: AbortSignal;
   onDelta?: (d: { content?: string; reasoning?: string }) => void;
 }
 
@@ -30,7 +30,7 @@ export async function streamChat(c: LlmConfig, req: ChatRequest): Promise<ChatRe
       method: 'POST', signal: req.signal,
       body: JSON.stringify({
         model: c.model, stream: true, stream_options: { include_usage: true }, max_tokens: req.maxTokens, messages: req.messages,
-        ...(req.tools?.length && { tools: req.tools }),
+        ...(req.tools?.length && { tools: req.tools, ...(req.toolChoice && { tool_choice: req.toolChoice }) }),
       }),
     });
   } catch (e) {

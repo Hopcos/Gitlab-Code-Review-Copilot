@@ -89,8 +89,14 @@ export function Findings({ s }: { s: Session }) {
     const l = of(k);
     return l.length > 0 && <details open={open} key={k}><summary>{name}（{l.length}）</summary>{l.map((f) => <Item key={f.id} s={s} f={f} />)}</details>;
   };
+  const clear = () => {
+    const judged = all.filter((f) => f.status !== 'open').length, posted = all.filter((f) => f.published).length;
+    const lost = [judged && `${judged} 条你的判断`, posted && `${posted} 条评论记录`].filter(Boolean).join('和 ');
+    if (confirm(`清除本 MR 的全部 ${all.length} 条疑点？${lost ? `其中的 ${lost}会一并删除。` : ''}\n审阅进度、对话和已发到 GitLab 的评论不受影响。想让 AI 完全从头检查，请同时清空对话。`)) store.clearFindings(s);
+  };
   return (
     <div className="pane">
+      {all.length > 0 && <div className="row end"><button className="ghost" disabled={!!s.abort} onClick={clear}>清除疑点</button></div>}
       {hidden > 0 && <div className="note">有 {hidden} 条 AI 疑点暂不显示，看完对应文件后出现。</div>}
       {!all.length && <div className="hint">AI 发现的具体疑点会列在这里，由你逐条判断。<p><button className="primary" disabled={!!s.abort || !store.llm} onClick={() => { store.setTab('chat'); store.findIssues(); }}>检查整个 MR</button></p></div>}
       {group('open', '待判断')}{group('todo', '待跟进')}{group('confirmed', '已确认')}{group('false', '误报', false)}
