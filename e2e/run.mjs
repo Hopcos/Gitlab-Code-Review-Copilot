@@ -806,6 +806,29 @@ async function webChat(b) {
   await panel.getByRole('button', { name: '清空' }).click();
   await turns(0);
   await shot(panel, 'web-empty');
+  // 输入框高度：在翻译页时切换网站（输入框隐藏中创建），以及侧边栏很窄时打开，都不能算错
+  const tall = async () => (await box.boundingBox()).height;
+  const normal = await tall();
+  await panel.getByRole('tab', { name: '翻译' }).click();
+  await mr.goto('https://wiki.example.com/x');
+  await panel.getByText('通用对话 wiki.example.com').waitFor();
+  await panel.getByRole('tab', { name: '对话' }).click();
+  const hiddenMounted = await tall();
+  await panel.setViewportSize({ width: 40, height: 800 });
+  await panel.reload();
+  await box.waitFor({ state: 'attached' });
+  await panel.setViewportSize({ width: 420, height: 800 });
+  await new Promise((r) => setTimeout(r, 200));
+  const narrowMounted = await tall();
+  check(Math.abs(hiddenMounted - normal) <= 2 && Math.abs(narrowMounted - normal) <= 2, `输入框高度应为 ${normal}：隐藏时创建 ${hiddenMounted}，窄宽度打开 ${narrowMounted}`);
+  await box.fill('一\n二\n三\n四\n五');
+  check((await tall()) > normal + 30, '多行时增高');
+  await box.fill('行\n'.repeat(30));
+  check((await tall()) === 180, `最高 180：${await tall()}`);
+  await box.fill('');
+  check(Math.abs((await tall()) - normal) <= 2, '清空后恢复');
+  await mr.goto(`${DOCS}/a`);
+  await panel.getByText('通用对话 docs.example.com').waitFor();
   // 通用会话补充要求：设置中保存后附加在内置提示词之后
   await panel.getByRole('button', { name: '设置' }).click();
   await panel.getByLabel(/通用会话补充要求/).fill('回答不超过一句');

@@ -35,11 +35,7 @@ export function Composer({ s }: { s: Session }) {
   const nextCaret = useRef<number | null>(null);
   useEffect(() => { if (store.focusTick) box.current?.focus(); }, [store.focusTick]);
   useLayoutEffect(() => {
-    const b = box.current;
-    if (!b) return;
-    b.style.height = 'auto';
-    b.style.height = `${Math.min(b.scrollHeight, 180)}px`;
-    if (nextCaret.current !== null) { b.setSelectionRange(nextCaret.current, nextCaret.current); nextCaret.current = null; }
+    if (nextCaret.current !== null) { box.current?.setSelectionRange(nextCaret.current, nextCaret.current); nextCaret.current = null; }
   }, [text]);
 
   const web = !s.ref, pageOn = web && store.pageOn, quicks = web ? (pageOn ? PAGE_QUICK : []) : QUICK;
