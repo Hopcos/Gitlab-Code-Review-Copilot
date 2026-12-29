@@ -1,4 +1,5 @@
 import type { LlmConfig } from './config';
+import { isAcp } from './config';
 import { streamChat, type ChatMessage, type ContentPart, type ToolDef, type Usage } from './llm';
 import { estimateTokens } from './tokens';
 
@@ -34,17 +35,43 @@ export interface AgentInput {
 /** 返回本轮新增的消息，供后续轮次使用；truncated 表示输出被长度上限截断，limited 表示查找被上限中止。 */
 export async function runAgent(a: AgentInput): Promise<{ messages: ChatMessage[]; truncated: boolean; limited: boolean }> {
   const own: ChatMessage[] = [{ role: 'user', content: a.question }];
-  let retried = false;
+  const acp = isAcp(a.llm);
+  let retried = false, forced = false;
   for (let round = 1; ; round++) {
     const messages = [...a.prefix, ...a.history, ...own];
     const room = a.llm.contextWindow - totalTokens(messages) - MARGIN;
-    const final = round > a.maxRounds || (round > 1 && room < Math.min(LOW_ROOM, a.llm.contextWindow / 8));
+    const final = forced || round > a.maxRounds || (round > 1 && room < Math.min(LOW_ROOM, a.llm.contextWindow / 8));
     const maxTokens = Math.min(a.llm.maxOutputTokens, room);
     if (maxTokens < 1024) throw new Error('内容已超出模型上下文上限，请新建对话或缩小范围');
     a.on.onRound();
-    // 收尾时仍带工具定义，以免前缀缓存失效
-    const r = await streamChat(a.llm, { messages: final ? [...messages, { role: 'user', content: FINAL_NOTE }] : messages, tools: a.tools, ...(final && a.tools.length && { toolChoice: 'none' as const }), maxTokens, signal: a.signal, onDelta: a.on.onDelta });
+    // 收尾时仍带工具定义，以免前缀缓存失效；本机代理由桥接程序限制调用次数，收尾时不再提供工具
+    const r = await streamChat(a.llm, {
+      messages: final ? [...messages, { role: 'user', content: FINAL_NOTE }] : messages,
+      tools: acp && final ? [] : a.tools,
+      ...(final && a.tools.length && { toolChoice: 'none' as const }),
+      maxTokens, signal: a.signal, onDelta: a.on.onDelta,
+      ...(acp && {
+        acp: {
+          maxRounds: a.maxRounds,
+          exec: (n, args, id) => a.exec(n, args, id),
+          onTool: (id, name, args, state) => a.on.onTool(id, name, args, state),
+        },
+      }),
+    });
     if (r.usage) a.on.onUsage(r.usage);
+    if (acp) {
+      // 本机代理自己完成查找，一次问答即一轮；工具过程只做记录，不进对话内容
+      if (r.content) { own.push({ role: 'assistant', content: r.content }); return { messages: own, truncated: r.finish === 'length', limited: final || !!r.limited }; }
+      if (final) {
+        if (retried) throw new Error('查找次数过多仍未得出结论，请缩小问题范围');
+        retried = true; // 代理没有理会收尾要求，再要一次
+        continue;
+      }
+      if (!r.limited) throw new Error('代理没有返回内容，请重试');
+      forced = true; // 代理只查了工具没作答：不带工具再问一次（这次机会算在重试之内）
+      retried = true;
+      continue;
+    }
     if (!r.toolCalls.length || final) {
       if (r.content) {
         own.push({ role: 'assistant', content: r.content });

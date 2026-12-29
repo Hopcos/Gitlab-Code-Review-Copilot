@@ -7,7 +7,7 @@
 import { createServer } from 'node:https';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { chromium } from 'playwright';
@@ -32,6 +32,7 @@ const files = Array.from({ length: 35 }, (_, i) => {
 const SCENES = { rapid: 'rapid overview viewed', parallel: 'rapid parallel', fbf: 'rapid fbf', legacy: 'legacy' };
 const IIDS = Object.fromEntries(Object.keys(SCENES).map((s, i) => [String(201 + i), s]));
 IIDS['307'] = 'review'; SCENES.review = 'rapid checked';
+IIDS['311'] = 'review'; // 本机代理场景：同样使用已勾选首个文件的页面
 const page = (scene) => `<!doctype html><meta name="csrf-token" content="csrf-mock"><title>MR</title><style>body{margin:0}diff-file{display:block;margin-bottom:16px}tr{height:20px}.rd-diff-file[data-virtual]{content-visibility:auto;contain-intrinsic-size:auto 100px}</style><body>
 <div class="diffs-tab" style="position:fixed;right:0"><a href="#" data-action="diffs">Changes</a></div>
 <nav style="position:fixed;width:200px;height:100vh;overflow:auto"></nav>
@@ -192,6 +193,33 @@ const ext = resolve('.output/chrome-mv3-test');
 const URLS = (iid) => `https://gitlab.example.com/demo/order-service/-/merge_requests/${iid}/diffs`;
 const MOCK_KEY = 'sk-mock-secret';
 const MOCK = { version: 1, activeLlm: 'mock', llms: [{ id: 'mock', name: '模拟', baseUrl: 'https://gitlab.example.com/mock-llm/v1', model: 'm', apiKey: MOCK_KEY }], mcpServers: [{ id: 'jira', url: 'https://gitlab.example.com/mcp', headers: { Authorization: 'Bearer mcp-mock-secret' } }] };
+// 本机代理：测试构建连的是单独的主机名，指向 e2e/mock-bridge.mjs，不会碰本机真实安装。
+// Chrome 传给宿主的环境变量不保证完整，所以脚本与日志固定放在 e2e 目录下的隐藏文件里。
+const ACP_HOST = 'com.code_review_copilot.bridge.test';
+const bridgeJson = resolve('e2e/.mock-bridge.json');
+const bridgeLogFile = resolve('e2e/.mock-bridge.log');
+const bridgeCmd = join(tmp, 'mock-bridge.cmd');
+const bridgeManifest = join(tmp, 'mock-bridge.manifest.json');
+/** 模拟桥接程序怎么回答；只有用到本机代理的那一个浏览器实例会读它 */
+const bridgeScript = (o) => writeFileSync(bridgeJson, JSON.stringify(o));
+const bridgeLog = () => { try { return readFileSync(bridgeLogFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+const bridgeSent = (t) => bridgeLog().filter((m) => m.t === t);
+/** 测试浏览器的注册表位置：Google Chrome 与 Chromium 分支用的根不同，两个都写。 */
+const BRIDGE_ROOTS = ['HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts', 'HKCU\\Software\\Chromium\\NativeMessagingHosts'];
+const unregisterBridge = () => {
+  for (const r of BRIDGE_ROOTS) { try { execFileSync('reg', ['delete', `${r}\\${ACP_HOST}`, '/f'], { stdio: 'ignore' }); } catch { /* 没注册过 */ } }
+};
+/** 注册模拟桥接程序；解压插件的 ID 由路径决定，各浏览器实例相同，注册一次即可。 */
+let bridgeRegistered = false;
+function registerBridge(id) {
+  if (bridgeRegistered) return;
+  bridgeRegistered = true;
+  writeFileSync(bridgeCmd, `@echo off\r\n"${process.execPath}" "${resolve('e2e/mock-bridge.mjs')}"\r\n`);
+  writeFileSync(bridgeManifest, JSON.stringify({ name: ACP_HOST, description: 'mock bridge', path: bridgeCmd, type: 'stdio', allowed_origins: [`chrome-extension://${id}/`] }));
+  for (const r of BRIDGE_ROOTS) execFileSync('reg', ['add', `${r}\\${ACP_HOST}`, '/ve', '/d', bridgeManifest, '/f'], { stdio: 'ignore' });
+}
+const ACP_LLM = { id: 'acp', name: '本机 Claude', type: 'acp', acp: { agent: 'claude' }, model: 'haiku', multimodal: true, contextWindow: 200_000, maxOutputTokens: 32_000, fullDiffTokens: 40_000 };
+const MOCK_ACP = { version: 1, activeLlm: 'acp', llms: [ACP_LLM], mcpServers: [{ id: 'jira', url: 'https://gitlab.example.com/mcp', headers: { Authorization: 'Bearer mcp-mock-secret' }, enabledTools: ['get_issue', 'update_issue'], autoApprove: ['get_issue'] }], ui: { prewarm: false } };
 
 async function browser(name) {
   const ctx = await chromium.launchPersistentContext(join(tmp, name), {
@@ -222,11 +250,12 @@ async function browser(name) {
   };
   return { ctx, sw, open };
 }
-/** 本机的真实 LLM 与 MCP 配置；GitLab 仍用模拟地址。只保留构建时已授权的服务，否则授权弹窗会卡住自动化。 */
+/** 本机的真实 LLM 与 MCP 配置；GitLab 仍用模拟地址。只保留构建时已授权的服务，否则授权弹窗会卡住自动化。
+ * 本机代理走模拟桥接程序，不掺进真实场景。 */
 const realConfig = () => {
   const c = JSON.parse(readFileSync('crc-config.local.json', 'utf8'));
   const host = (u) => new URL(u).hostname, allowed = new Set(siteFor('test').serviceUrls.map(host));
-  const llms = c.llms.filter((l) => allowed.has(host(l.baseUrl)));
+  const llms = (c.llms ?? []).filter((l) => l.type !== 'acp' && allowed.has(host(l.baseUrl)));
   return { ...c, llms, activeLlm: llms.some((l) => l.id === c.activeLlm) ? c.activeLlm : llms[0]?.id ?? '', mcpServers: (c.mcpServers ?? []).filter((m) => allowed.has(host(m.url))), gitlab: { baseUrl: 'https://gitlab.example.com' } };
 };
 const importCfg = async (panel, cfg) => { await panel.getByLabel('配置 JSON').first().fill(JSON.stringify(cfg)); await panel.getByRole('button', { name: '导入', exact: true }).click(); await panel.locator('.composer').waitFor(); };
@@ -851,6 +880,104 @@ async function webChat(b) {
   check(!errors.length, `页面报错：${errors.join('；')}`);
 }
 
+/** 本机代理（模拟桥接程序）：提问走桥接，工具仍在插件里执行。 */
+async function acpBridge(b) {
+  const { mr, panel, errors } = await b.open('311');
+  await importCfg(panel, MOCK_ACP);
+  const box = panel.getByLabel('问题'), last = panel.locator('.turn').last();
+  const turns = (n) => until(async () => (await panel.locator('.turn footer').count()) === n, `第 ${n} 轮回答完成`, 30_000);
+  const sent = () => bridgeSent('ask').at(-1);
+  const sys = () => bridgeSent('open').at(-1)?.system ?? '';
+
+  // 设置页显示桥接程序状态；本机 Claude 可用，Codex 缺适配器，可重新检测与下载安装脚本
+  await panel.getByRole('button', { name: '设置' }).click();
+  await panel.getByText('桥接程序 mock').waitFor();
+  await panel.getByText(/Codex CLI 缺适配器/).waitFor();
+  const before = bridgeSent('hello').length;
+  await panel.getByRole('button', { name: '重新检测' }).click();
+  await until(async () => bridgeSent('hello').length > before, '重新检测应再次询问桥接程序');
+  const dl = panel.waitForEvent('download');
+  await panel.getByRole('button', { name: '下载安装脚本' }).click();
+  const file = await dl;
+  check(/安装\.cmd$/.test(file.suggestedFilename()), `应下载安装脚本：${file.suggestedFilename()}`);
+  const text = readFileSync(await file.path(), 'utf8');
+  check(text.includes(`--extension ${new URL(b.sw.url()).host}`) && text.includes('more +') && text.includes('install.mjs'), '脚本应内嵌适配器安装命令与插件 ID');
+  await panel.getByRole('button', { name: '返回' }).click();
+
+  // 提问：代理请求的工具由插件执行，回答流式显示
+  await panel.getByRole('button', { name: '整个 MR', exact: true }).click();
+  bridgeScript({ think: '先看这处改动', tools: [{ name: 'search_diff', args: { query: 'value_30_7' }, echo: true }], answer: '结论见 [[src/module30/Service30.ts:13]]' });
+  await box.fill('这里有什么问题'); await box.press('Enter');
+  await turns(1);
+  const ask1 = sent();
+  check(ask1.text.includes('【用户】') && ask1.text.includes('提问范围'), `提问应带上对话记录：${String(ask1.text).slice(0, 120)}`);
+  check(sys().includes('待审阅的改动内容') && sys().includes('不要调用读取本机文件'), `会话说明应列出工具与限制：${String(sys()).slice(-200)}`);
+  check(ask1.images === undefined || ask1.images.length === 0, '没有图片时不附图片');
+  const steps = await last.locator('.steps li').evaluateAll((e) => e.map((x) => `${x.className}:${x.textContent}`));
+  check(steps.some((x) => x.startsWith('ok:搜索 diff')), `查找过程应显示工具执行：${steps.join('|')}`);
+  check((await last.innerText()).includes('查到：') && (await last.innerText()).includes('value_30_7'), '工具结果应出现在回答里');
+  await until(async () => inView(await rowTop(mr, 30, 13)), '回答中的引用照常跳转');
+
+  // 疑点：代理调用 record_findings 仍写入本机清单
+  bridgeScript({ answer: '已记录 1 条疑点', tools: [{ name: 'record_findings', args: { findings: [{ title: '缺少校验', path: 'src/module3/Service3.ts', line: 10, severity: 'high', detail: '见 [[src/module3/Service3.ts:10]]', comment: '请确认' }] } }] });
+  await panel.getByRole('button', { name: '整个 MR', exact: true }).click();
+  await box.fill('检查潜在问题'); await box.press('Enter');
+  await turns(2);
+  await panel.getByRole('tab', { name: /^疑点/ }).click();
+  await panel.getByText('缺少校验').waitFor();
+
+  // MCP 工具：查询类由插件直接执行；修改类仍要确认
+  bridgeScript({ answer: '已查询', tools: [{ name: 'mcp1_get_issue', args: { issueKey: 'ABC-1' }, echo: true }] });
+  await panel.getByRole('tab', { name: '对话' }).click();
+  await box.fill('查一下 JIRA'); await box.press('Enter');
+  await turns(3);
+  check(mcpLog.some((m) => m.name === 'get_issue'), 'MCP 查询工具应照常执行');
+  check(!(await panel.locator('.approve').count()), '查询类工具不应弹出确认');
+
+  bridgeScript({ answer: '已更新', tools: [{ name: 'mcp1_update_issue', args: { issueKey: 'ABC-1' }, echo: true }] });
+  await box.fill('改一下 JIRA'); await box.press('Enter');
+  await panel.getByRole('button', { name: '允许这一次' }).waitFor();
+  const n = mcpLog.length;
+  await panel.getByRole('button', { name: '允许这一次' }).click();
+  await turns(4);
+  check(mcpLog.length === n + 1 && mcpLog.at(-1).name === 'update_issue', '修改类工具确认后执行');
+
+  // 到轮数上限：不再提供工具，并提示只依据已有内容作答
+  await panel.getByRole('button', { name: '设置' }).click();
+  await panel.getByLabel(/单次提问最多查找轮数/).fill('1');
+  await panel.getByRole('button', { name: '返回' }).click();
+  bridgeScript({ answers: [{ answer: '', limited: true, tools: [{ name: 'search_diff', args: { query: 'x' } }] }, { answer: '只能凭已有内容作答' }] });
+  await box.fill('再查一次'); await box.press('Enter');
+  await turns(5);
+  const opens = bridgeSent('open');
+  check(opens.at(-1).tools.length === 0, `收尾提问不应带工具：${JSON.stringify(opens.at(-1).tools)}`);
+  check((await last.innerText()).includes('查找次数已到上限'), '回答上注明到达上限');
+
+  // 停止：回答正在输出时停止，桥接收到 cancel，回答标记为已停止
+  bridgeScript({ answer: '一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十', stream: true, pace: 200 });
+  await box.fill('慢慢说'); await box.press('Enter');
+  await until(async () => (await last.textContent()).includes('一二三四'), '开始流式输出');
+  await panel.getByRole('button', { name: '停止' }).click();
+  await turns(6);
+  check(bridgeSent('cancel').length === 1, '停止应转发给桥接程序');
+  check((await last.textContent()).includes('已停止'), '应显示已停止');
+  check(!(await last.textContent()).includes('九十'), '停止后不应继续输出');
+
+  // 代理没有作答时给出可读的提示
+  await panel.getByRole('button', { name: '设置' }).click();
+  await panel.getByLabel(/单次提问最多查找轮数/).fill('50');
+  await panel.getByRole('button', { name: '返回' }).click();
+  bridgeScript({ answer: '', stopReason: 'end_turn' });
+  await box.fill('说点什么'); await box.press('Enter');
+  await turns(7);
+  check((await last.innerText()).includes('代理没有返回内容'), `应提示代理没有作答：${await last.innerText()}`);
+  // 一次会话结束即关闭，不留下常驻进程
+  check(bridgeSent('close').length >= 1, '每次提问后应关闭会话');
+  await mr.goto('https://gitlab.example.com/demo/order-service/-/merge_requests/311/diffs');
+  await shot(panel, 'acp');
+  check(!errors.length, `页面报错：${errors.join('；')}`);
+}
+
 async function realJira(b) {
   const { panel } = await b.open('304');
   await panel.locator('.composer, .settings').first().waitFor();
@@ -898,18 +1025,41 @@ async function realLlm(b) {
   await until(async () => inView(await rowTop(mr, +fi, +ln)), `应自动跳到首个引用 ${cites[0]}；全部引用 ${cites.join('|')}；行位置 ${await rowTop(mr, +fi, +ln)}；提示 ${await panel.locator('.toast').allTextContents()}`);
 }
 
+/** 桥接程序未安装（已取消注册）：配置本机代理后设置页自动检测，给出下载脚本与重新检测按钮。 */
+async function acpMissing(b) {
+  const { panel, errors } = await b.open('311');
+  await importCfg(panel, MOCK_ACP);
+  await panel.getByRole('button', { name: '设置' }).click();
+  // 保存配置后已自动检测，无需刷新
+  await panel.getByText('未连上本机桥接程序').waitFor();
+  const dl = panel.waitForEvent('download');
+  await panel.getByRole('button', { name: '下载安装脚本' }).click();
+  const file = await dl;
+  check(/安装\.cmd$/.test(file.suggestedFilename()), `应下载安装脚本：${file.suggestedFilename()}`);
+  const text = readFileSync(await file.path(), 'utf8');
+  check(text.startsWith('@echo off') && text.includes('certutil -decode') && text.includes('install.mjs') && text.includes(`--extension ${new URL(b.sw.url()).host}`), '脚本应自解压并内嵌插件 ID');
+  check(await panel.locator('.toast').innerText().then((t) => t.includes('已下载')), '应提示已下载');
+  await panel.getByRole('button', { name: '重新检测' }).click();
+  await panel.getByText('未连上本机桥接程序').waitFor();
+  await shot(panel, 'acp-missing');
+  check(!errors.length, `页面报错：${errors.join('；')}`);
+}
+
 const results = [];
 const only = process.env.CRC_ONLY; // 只运行名称包含该文字的场景
 const job = async (name, fn) => { if (only && !name.includes(only)) return; try { await fn(); results.push(true); mark(`通过　${name}`); } catch (e) { results.push(false); mark(`失败　${name}：${e.message.split('\n').slice(0, 4).join(' ')}`); } };
 const real = existsSync('crc-config.local.json') && process.env.CRC_REAL !== '0'; // 打包时只跑模拟场景，不受外部服务影响
-const [b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11] = await Promise.all([browser('p1'), browser('p2'), browser('p3'), real ? browser('p4') : null, real ? browser('p5') : null, browser('p6'), real ? browser('p7') : null, browser('p8'), real ? browser('p9') : null, browser('p10'), browser('p11')]);
+const [b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13] = await Promise.all([browser('p1'), browser('p2'), browser('p3'), real ? browser('p4') : null, real ? browser('p5') : null, browser('p6'), real ? browser('p7') : null, browser('p8'), real ? browser('p9') : null, browser('p10'), browser('p11'), browser('p12'), browser('p13')]);
 mark('浏览器已启动');
+await job('本机代理缺少桥接程序', () => acpMissing(b13)); // 必须在注册模拟桥接程序之前
+registerBridge(new URL(b1.sw.url()).host); // 模拟桥接程序只允许本测试的插件访问
 { const { mr, panel } = await b1.open('200'); await importCfg(panel, MOCK); await panel.close(); await mr.close(); } // 四个场景共用配置，先导入一次
 try {
   await Promise.all([
     job('疑点、进度与评论', () => review(b8)),
     job('折叠、图片与翻译', () => extras(b10)),
     job('通用对话与读取网页', () => webChat(b11)),
+    job('本机代理与桥接程序', () => acpBridge(b12)),
     ...Object.entries(IIDS).filter(([, s]) => s !== 'review').map(([iid, s]) => job(`交互（${s}）`, () => interactions(b1, iid, s))),
     job('设置与分享', () => settings(b2)),
     job('MCP、SKILL 与导读', () => phase2(b3)),
@@ -918,14 +1068,15 @@ try {
   ]);
   await job('安全与缓存', async () => {
     check(!leaked, '不得请求外部图片地址');
-    check(writes.every((p) => /\/merge_requests\/307\/(draft_notes|discussions)$/.test(p)), `只允许评论类写请求：${writes.join('|')}`);
+    check(writes.every((p) => /\/merge_requests\/(307|311)\/(draft_notes|discussions)$/.test(p)), `只允许评论类写请求：${writes.join('|')}`);
     check(llmLog.every((x) => !x.raw.includes('secret')), '密钥不得进入请求正文');
     const p = llmLog.filter((x) => x.body.model === 'm' && !x.raw.includes('ABC-7')).map((x) => JSON.stringify(x.body.messages.slice(0, 2)));
     check(new Set(p).size === 1, `固定前缀应逐字一致，实际 ${new Set(p).size} 种`);
     check(llmLog.some((x) => x.body.max_tokens === 1), '应发送预热请求');
   });
 } finally {
-  await Promise.all([b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11].map((b) => b?.ctx.close()));
+  await Promise.all([b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13].map((b) => b?.ctx.close()));
+  unregisterBridge();
   server.closeAllConnections(); server.close();
   rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });
 }

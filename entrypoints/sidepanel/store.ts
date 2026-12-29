@@ -1,6 +1,8 @@
 import { runAgent, fitHistory, totalTokens } from '../../lib/agent';
+import { bridgeHello, type Hello } from '../../lib/acp';
+import { downloadInstaller } from '../../lib/bridge-install';
 import { extractCitations, type Citation } from '../../lib/citations';
-import { DEFAULT_CONFIG, isPlaceholder, normalizeConfig, parseConfig, serviceOrigins, type Config, type LlmConfig, type McpConfig, type SkillConfig } from '../../lib/config';
+import { DEFAULT_CONFIG, isAcp, isPlaceholder, normalizeConfig, parseConfig, serviceOrigins, type Config, type LlmConfig, type McpConfig, type SkillConfig } from '../../lib/config';
 import { attachText, buildMaterial, buildScope, issueKeys, type Material, type Scope } from '../../lib/context';
 import { ApiError, mrPath, parseMrUrl, type ApiGet, type MrRef } from '../../lib/gitlab';
 import { streamChat, userContent, type ChatMessage, type Usage } from '../../lib/llm';
@@ -9,7 +11,7 @@ import { PORT, type PageEvent, type PageRequest, type PostResult } from '../../l
 import { loadHeadSha, loadMr, type IndexedFile, type MrIndex } from '../../lib/mr';
 import { createFetcher } from '../../lib/net';
 import { lineUrl, type JumpResult, type JumpTarget, type Loc } from '../../lib/page';
-import { guidePrompt, ISSUES_PROMPT, REVIEW_FIRST_NOTE, webSystem } from '../../lib/prompts';
+import { acpToolNote, guidePrompt, ISSUES_PROMPT, REVIEW_FIRST_NOTE, webSystem } from '../../lib/prompts';
 import { linksIn, readRef, refKey, refMessages, suggestPages, type RefItem, type RefState } from '../../lib/refs';
 import { translateMessages, type Target } from '../../lib/translate';
 import { commentMessages, emptyReview, escapeQuickActions, FINDING_TOOL, findingsText, isHidden, nextUnviewed, notePosition, recordFindings, setViewed, viewState, type Finding, type FindingStatus, type Review } from '../../lib/review';
@@ -63,6 +65,9 @@ class Store {
   pinned: Loc | null = null;
   mcp: McpServerState[] = [];
   tab: Tab = 'chat';
+  /** 本机桥接程序状态：undefined 表示正在检测，null 表示没连上 */
+  bridge: Hello | null | undefined = undefined;
+  bridgeBusy = false;
   update = ''; // 已下载、等待生效的新版本
   private writer = crypto.randomUUID(); // 区分审阅记录是否由本窗口写入
   toast = '';
@@ -161,13 +166,32 @@ class Store {
       }
       if (c.translations) { this.history = (c.translations.newValue as Translated[] | undefined) ?? []; this.emit(); }
       if (!c.config?.newValue) return;
-      try { this.config = parseConfig(c.config.newValue as string); this.syncMcp(); this.emit(); } catch { /* 忽略 */ }
+      try { this.config = parseConfig(c.config.newValue as string); this.syncMcp(); this.emit(); this.checkBridge(); } catch { /* 忽略 */ }
     });
     // 侧边栏打开时更新不会自动生效，由用户决定时机；不处理则在关闭侧边栏后生效
     chrome.runtime.onUpdateAvailable.addListener((d) => { this.update = d.version; this.emit(); });
     setInterval(() => void this.checkNewCommits(), 60_000);
+    // 运行完安装脚本回到侧边栏时自动重新检测，不用手动点
+    window.addEventListener('focus', () => { if (this.bridge === null && this.config.llms.some(isAcp)) this.checkBridge(); });
     await this.syncTab();
     this.emit();
+    this.checkBridge();
+  }
+
+  /** 检测本机桥接程序；配置了本机代理时在启动、保存与切换 LLM 后自动调用。 */
+  async checkBridge(): Promise<void> {
+    if (!this.config.llms.some(isAcp)) { if (this.bridge !== undefined) { this.bridge = undefined; this.emit(); } return; }
+    try { this.bridge = await bridgeHello(); } catch { this.bridge = null; }
+    this.emit();
+  }
+  /** 下载一键安装脚本（自解压 .cmd），用户双击即可完成注册与适配器安装。 */
+  async downloadBridgeInstaller(): Promise<void> {
+    this.bridgeBusy = true; this.emit();
+    try {
+      const name = await downloadInstaller();
+      this.say(`已下载「${name}」，请双击运行后点「重新检测」`);
+    } catch (e) { this.say(`下载失败：${errText(e)}`); }
+    finally { this.bridgeBusy = false; this.emit(); }
   }
 
   /** 仅由服务器统一安装的版本带有升级地址。 */
@@ -482,7 +506,7 @@ class Store {
     const llm = this.llm, m = this.material(s);
     await this.mcpReady; // 工具定义和参考资料也属于缓存前缀，需先就绪
     await s.refsReady;
-    if (!this.config.ui.prewarm || !llm || !m || isPlaceholder(llm.apiKey) || s.abort) return;
+    if (!this.config.ui.prewarm || !llm || !m || isAcp(llm) || isPlaceholder(llm.apiKey) || s.abort) return;
     const tools = [...TOOLS, FINDING_TOOL, ...bindTools(this.mcp).defs];
     const refs = refMessages(s.refs ?? []);
     const messages = refs.length ? [...m.messages, refs[0]!] : m.messages.slice(0, 2);
@@ -596,7 +620,12 @@ class Store {
       if (down.length) turn.notice = [turn.notice, `MCP 未连接，本次未使用：${down.join('、')}`].filter(Boolean).join('；');
       const language = this.config.prompts.language;
       const prefix: ChatMessage[] = material ? [...material.messages, ...refMessages(s.refs ?? [])] : [{ role: 'system', content: webSystem(language, this.config.prompts.chat) }];
+      const mcpNames = new Map<string, string>();
+      for (const t of mcp.defs) { const b = mcp.map.get(t.function.name); if (b) mcpNames.set(t.function.name, `${b.server.config.id} · ${b.tool.name}`); }
       const tools = [...(web ? [] : [...TOOLS, FINDING_TOOL]), ...mcp.defs];
+      // 本机代理把资料与历史压成一条提问，需要说明工具结果来自哪里
+      const acpNames = new Set(tools.map((t) => t.function.name));
+      if (isAcp(llm)) prefix.push({ role: 'system', content: acpToolNote(!!material, acpNames, mcpNames) });
       // 工具定义同样占用上下文，先从总量中扣除
       const budget = { ...llm, contextWindow: llm.contextWindow - estimateTokens(JSON.stringify(tools)) };
       // 图片和网页正文只在提问记录中保存一份，发送时再附到该轮提问上
@@ -738,6 +767,7 @@ class Store {
     await chrome.storage.local.set({ config: JSON.stringify(c) });
     if (gitlabChanged) await this.syncTab();
     this.emit();
+    this.checkBridge();
     if (this.current?.index) void this.prewarm(this.current);
   }
   private warmTimer: ReturnType<typeof setTimeout> | undefined;

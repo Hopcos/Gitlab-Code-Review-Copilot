@@ -1,5 +1,7 @@
 import type { LlmConfig } from './config';
+import { isAcp } from './config';
 import { createFetcher, sseData } from './net';
+import { streamChatAcp } from './acp';
 
 export interface ToolCall { id: string; type: 'function'; function: { name: string; arguments: string } }
 export type ContentPart = { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } };
@@ -10,10 +12,18 @@ export type ChatMessage =
   | { role: 'tool'; tool_call_id: string; content: string };
 export interface ToolDef { type: 'function'; function: { name: string; description: string; parameters: object } }
 export interface Usage { prompt: number; completion: number; cached: number }
-export interface ChatResult { content: string; toolCalls: ToolCall[]; usage?: Usage; finish?: string }
+export interface ChatResult { content: string; toolCalls: ToolCall[]; usage?: Usage; finish?: string; limited?: boolean }
+/** 本机代理的本地执行环境：工具仍在插件里跑，桥接程序按 maxRounds 限制调用次数。 */
+export interface AcpRun {
+  /** id 为桥接程序给出的调用编号，用于把过程与结果对上 */
+  exec: (name: string, args: Record<string, unknown>, id: string) => Promise<string>;
+  maxRounds: number;
+  onTool?: (id: string, name: string, args: Record<string, unknown>, state: 'running' | 'ok' | 'error') => void;
+}
 export interface ChatRequest {
   messages: ChatMessage[]; tools?: ToolDef[]; toolChoice?: 'none'; maxTokens: number; signal: AbortSignal;
   onDelta?: (d: { content?: string; reasoning?: string }) => void;
+  acp?: AcpRun;
 }
 
 /** 没有图片时保持纯文本，兼容不支持数组内容的服务。 */
@@ -23,6 +33,7 @@ export const userContent = (text: string, images: string[]): string | ContentPar
 const scrub = (s: string, key: string) => (key ? s.replaceAll(key, '***') : s);
 
 export async function streamChat(c: LlmConfig, req: ChatRequest): Promise<ChatResult> {
+  if (isAcp(c)) return streamChatAcp(c, req);
   const f = createFetcher(c.baseUrl, { ...(c.apiKey && { Authorization: `Bearer ${c.apiKey}` }), 'Content-Type': 'application/json' });
   let res: Response;
   try {

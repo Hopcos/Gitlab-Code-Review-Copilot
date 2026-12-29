@@ -45,6 +45,20 @@ export const TRANSLATE_PROMPT = `你是软件研发领域的专业翻译。目�
 4. 专业术语用业内通用译法，没有通用译法时保留原文
 5. 只输出译文，不加说明`;
 
+/**
+ * 本机代理只收到一条压平的提问，工具名也可能被改写，因此单独说明工具与来源。
+ * names 为本次可用的工具，labels 给出 MCP 工具对应的服务名。
+ */
+export function acpToolNote(hasMaterial: boolean, names: Set<string>, labels: Map<string, string>): string {
+  const list = [...names].map((n) => (labels.get(n) ? `${n}（${labels.get(n)}）` : n));
+  return [
+    '本次对话由浏览器插件转给本机代理，全部内容合并在一条消息里，用【用户】【助手】【工具结果】标明身份。',
+    hasMaterial ? '待审阅的改动内容与资料在同一条消息中，可以用工具按需读取更多细节。' : '',
+    list.length ? `可用工具：${list.join('、')}。需要更多信息时调用它们，结果会作为「工具结果」返回。` : '本次没有可用工具，只依据已有内容回答。',
+    '不要调用读取本机文件或执行命令的工具：你看不到代码仓库，也不要在本机查找内容。',
+  ].filter(Boolean).join('\n');
+}
+
 export const guidePrompt = (hasRefs: boolean, reviewFirst = false) => [
   '为这个 MR 生成导读，帮助我高效审阅。包括：',
   `1. 改动意图：两三句话说明目的${hasRefs ? '。' : '；如果能查到相关 Jira 单，结合需求说明。'}`,

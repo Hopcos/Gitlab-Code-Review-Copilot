@@ -1,9 +1,15 @@
 import { TRANSLATE_PROMPT } from './prompts';
+export type LlmKind = 'openai-compatible' | 'acp';
+/** 本机的编程代理，通过 ACP 协议调用，沿用各自的登录状态，不需要 API Key */
+export type AcpAgent = 'claude' | 'codex';
+export const ACP_AGENT_NAMES: Record<AcpAgent, string> = { claude: 'Claude Code', codex: 'Codex CLI' };
 export interface LlmConfig {
-  id: string; name: string; type: 'openai-compatible'; baseUrl: string; model: string; apiKey: string;
+  id: string; name: string; type: LlmKind; baseUrl: string; model: string; apiKey: string;
   contextWindow: number; maxOutputTokens: number; fullDiffTokens: number;
   /** 模型能否识别图片 */
   multimodal?: boolean;
+  /** type 为 acp 时必填；这里只有代理名称，不含任何命令或路径 */
+  acp?: { agent: AcpAgent };
 }
 export interface McpConfig { id: string; enabled?: boolean; url: string; headers?: Record<string, string>; enabledTools?: string[]; autoApprove?: string[] }
 export interface SkillConfig { id: string; name: string; description: string; match: string[]; instructions: string; tools: string[]; enabled: boolean }
@@ -21,6 +27,12 @@ export interface Config {
 }
 
 export const LLM_DEFAULTS = { contextWindow: 1_048_576, maxOutputTokens: 393_216, fullDiffTokens: 200_000 };
+/** 代理按套餐额度计费，默认少附 diff、按需读取；上限可按各家实际情况修改。 */
+export const ACP_DEFAULTS: Record<AcpAgent, { model: string; contextWindow: number; maxOutputTokens: number; fullDiffTokens: number }> = {
+  claude: { model: 'haiku', contextWindow: 200_000, maxOutputTokens: 32_000, fullDiffTokens: 40_000 },
+  codex: { model: '', contextWindow: 200_000, maxOutputTokens: 32_000, fullDiffTokens: 40_000 },
+};
+export const isAcp = (l: LlmConfig) => l.type === 'acp';
 declare const __GITLAB_URL__: string; // 构建时写入，见 wxt.config.ts
 const GITLAB_URL = typeof __GITLAB_URL__ === 'string' ? __GITLAB_URL__ : 'https://gitlab.example.com';
 export const DEFAULT_CONFIG: Config = {
@@ -60,13 +72,20 @@ export function normalizeConfig(raw: unknown): Config {
   const llms: LlmConfig[] = (raw.llms ?? []).map((l: any, i: number) => {
     const at = `llms[${i}]`;
     if (!isObj(l)) throw new Error(`${at} 必须是对象`);
-    if (!l.model) throw new Error(`${at} 缺少 model`);
+    const acp = l.type === 'acp';
+    if (!acp && !l.model) throw new Error(`${at} 缺少 model`);
+    const agent: AcpAgent = l.acp?.agent === 'codex' ? 'codex' : 'claude';
+    const dflt = ACP_DEFAULTS[agent];
     const c = {
-      ...l, id: l.id, name: l.name || l.id, type: 'openai-compatible' as const, baseUrl: httpUrl(l.baseUrl, `${at}.baseUrl`),
-      model: String(l.model), apiKey: String(l.apiKey ?? ''), multimodal: l.multimodal === true,
-      contextWindow: positiveInt(l.contextWindow, LLM_DEFAULTS.contextWindow, `${at}.contextWindow`),
-      maxOutputTokens: positiveInt(l.maxOutputTokens, LLM_DEFAULTS.maxOutputTokens, `${at}.maxOutputTokens`),
-      fullDiffTokens: positiveInt(l.fullDiffTokens, LLM_DEFAULTS.fullDiffTokens, `${at}.fullDiffTokens`, 0),
+      ...l, id: l.id, name: l.name || l.id,
+      // ACP 不使用地址与密钥，固定为空，避免带着它们去申请授权
+      baseUrl: acp ? '' : httpUrl(l.baseUrl, `${at}.baseUrl`),
+      model: String(l.model ?? ''), apiKey: acp ? '' : String(l.apiKey ?? ''), multimodal: l.multimodal === true,
+      type: (acp ? 'acp' : 'openai-compatible') as LlmKind,
+      ...(acp ? { acp: { agent } } : { acp: undefined }),
+      contextWindow: positiveInt(l.contextWindow, acp ? dflt.contextWindow : LLM_DEFAULTS.contextWindow, `${at}.contextWindow`),
+      maxOutputTokens: positiveInt(l.maxOutputTokens, acp ? dflt.maxOutputTokens : LLM_DEFAULTS.maxOutputTokens, `${at}.maxOutputTokens`),
+      fullDiffTokens: positiveInt(l.fullDiffTokens, acp ? dflt.fullDiffTokens : LLM_DEFAULTS.fullDiffTokens, `${at}.fullDiffTokens`, 0),
     };
     if (c.maxOutputTokens >= c.contextWindow) throw new Error(`${at}.maxOutputTokens 必须小于 contextWindow`);
     return c;
@@ -109,21 +128,23 @@ const slot = (...p: string[]) => `<${p.join('_').replace(/[^\p{L}\p{N}]+/gu, '_'
 export function redact(c: Config): Config {
   return {
     ...c,
-    llms: c.llms.map((l) => ({ ...l, apiKey: slot(l.id, 'KEY') })),
+    llms: c.llms.map((l) => (isAcp(l) ? l : { ...l, apiKey: slot(l.id, 'KEY') })),
     mcpServers: c.mcpServers.map((m) => ({ ...m, ...(m.headers && { headers: Object.fromEntries(Object.keys(m.headers).map((k) => [k, slot(m.id, k)])) }) })),
   };
 }
 export function missingSecrets(c: Config): string[] {
   return [
-    ...c.llms.filter((l) => isPlaceholder(l.apiKey)).map((l) => `LLM ${l.id}`),
+    ...c.llms.filter((l) => !isAcp(l) && isPlaceholder(l.apiKey)).map((l) => `LLM ${l.id}`),
     ...c.mcpServers.filter((m) => Object.values(m.headers ?? {}).some(isPlaceholder)).map((m) => `MCP ${m.id}`),
   ];
 }
+/** 配置项在界面上的一句话说明。 */
+export const llmAddress = (l: LlmConfig) => (isAcp(l) ? `本机代理 ${ACP_AGENT_NAMES[l.acp?.agent ?? 'claude']}` : l.baseUrl);
 
 // ---- 导入 ----
 /** 占位符沿用本机密钥，但仅当服务地址同源，防止密钥被导向新地址。 */
 function keepSecrets(next: Config, cur: Config): Config {
-  const same = (a: string, b: string) => new URL(a).origin === new URL(b).origin;
+  const same = (a: string, b: string) => !!a && !!b && new URL(a).origin === new URL(b).origin;
   return {
     ...next,
     llms: next.llms.map((l) => {
@@ -159,7 +180,7 @@ export function describeImport(cur: Config, incoming: Config): string[] {
     return JSON.stringify(x) === JSON.stringify(y) ? [] : [`变更 ${kind}：${y.id}${addr(y)}`];
   });
   return [
-    ...cmp('LLM', cur.llms, inc.llms, (x) => `（${x.baseUrl}）`), ...cmp('MCP', cur.mcpServers, inc.mcpServers, (x) => `（${x.url}）`),
+    ...cmp('LLM', cur.llms, inc.llms, (x) => `（${llmAddress(x)}）`), ...cmp('MCP', cur.mcpServers, inc.mcpServers, (x) => `（${x.url}）`),
     ...cmp('SKILL', cur.skills, inc.skills, () => ''),
     ...(inc.prompts.system && inc.prompts.system !== cur.prompts.system ? ['变更 MR 审阅补充要求'] : []),
     ...(inc.prompts.chat && inc.prompts.chat !== cur.prompts.chat ? ['变更 通用会话补充要求'] : []),
@@ -167,7 +188,7 @@ export function describeImport(cur: Config, incoming: Config): string[] {
     ...missingSecrets(inc).map((s) => `需要补填密钥：${s}`),
   ];
 }
-export const serviceOrigins = (c: Config) => [...new Set([...c.llms.map((l) => l.baseUrl), ...c.mcpServers.filter((m) => m.enabled !== false).map((m) => m.url)].map((u) => { const x = new URL(u); return `${x.protocol}//${x.hostname}/*`; }))];
+export const serviceOrigins = (c: Config) => [...new Set([...c.llms.map((l) => l.baseUrl), ...c.mcpServers.filter((m) => m.enabled !== false).map((m) => m.url)].filter(Boolean).map((u) => { const x = new URL(u); return `${x.protocol}//${x.hostname}/*`; }))];
 /** 由名称生成不重复的 id。 */
 export function newId(name: string, used: string[], fallback: string): string {
   const base = name.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '') || fallback;

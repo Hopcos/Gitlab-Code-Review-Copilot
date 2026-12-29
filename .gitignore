@@ -28,3 +28,6 @@ Thumbs.db
 .idea/
 .vscode/
 *.log
+
+# 端到端测试给模拟桥接程序用的临时脚本与日志
+e2e/.mock-bridge*

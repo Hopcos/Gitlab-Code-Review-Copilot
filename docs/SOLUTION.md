@@ -207,6 +207,18 @@ MR 有新提交时提示「代码已更新」，重建索引，旧回答标为�
       "contextWindow": 1048576,
       "maxOutputTokens": 393216,
       "fullDiffTokens": 200000
+    },
+    {
+      "id": "local",
+      "name": "本机 Claude",
+      "type": "acp",
+      "acp": { "agent": "claude" },
+      "model": "haiku",
+      "baseUrl": "",
+      "apiKey": "",
+      "contextWindow": 200000,
+      "maxOutputTokens": 32768,
+      "fullDiffTokens": 40000
     }
   ],
   "mcpServers": [
@@ -317,6 +329,34 @@ SKILL 由指令、文件匹配规则和建议使用的工具组成，不执行�
 - 页面内容仅在用户打开「带上本页」并提问时读取一次，按网站授权；注入的脚本只取可见文字和选中内容，不读输入框的值。
 - 网页内容标为数据而非指令；对话含网页内容时，只有查询类 MCP 工具可免确认。
 - **不做页面操作。** 让 AI 点击或填写页面留待以后评估；届时必须禁止操作 GitLab，避免绕过人工审核。
+
+### 本机代理 ACP（0.8.0）
+
+解决「手上没有 API Key」：把推理交给本机的 Claude Code / Codex CLI，用它们已有的登录状态和套餐额度。协议是 [Agent Client Protocol](https://agentclientprotocol.com) v1，走 stdio。
+
+**链路：** 插件 ⇄（Native Messaging）⇄ `native/host.mjs` ⇄（换行分隔的 JSON-RPC）⇄ ACP 适配器 ⇄ 代理命令行。适配器是 npm 包 `@agentclientprotocol/claude-agent-acp` 与 `@agentclientprotocol/codex-acp`。
+
+**安装：** 扩展不能写注册表或启动外部程序，因此能自动化的只有「检测」：侧边栏打开、保存配置（含导入）、切换 LLM 时自动调用桥接程序的 `hello`。未连上时设置页显示「下载安装脚本」与「重新检测」；脚本由 `lib/bridge-install.ts` 把随插件发布的 `host.mjs`、`install.mjs` 打成一个不压缩 zip（base64）内嵌的自解压 `.cmd`，运行时用系统自带的 `certutil -decode` 还原、`tar.exe` 解压，再调用 Node 执行安装。`install.mjs` 会自动把缺失的适配器装到 `%LOCALAPPDATA%\code-review-copilot\adapters\<代理>\`（每个代理一个前缀目录，互不清除；本机已有对应命令行程序时 `--omit=optional` 只装脚本部分，不下载平台二进制），并写入 `host.json`、包装脚本、注册表（含插件 ID 白名单）。
+
+**一次提问一个进程**：`open` 启动代理并建会话，`ask` 提问，回答完 `close`。插件把系统提示单独传出，其余历史与 diff 压成一条文字（`【用户】/【助手】/【工具结果】`），图片最多 8 张。
+
+**工具怎么办：** 插件的工具经 MCP-over-ACP 暴露给代理（`session/new.mcpServers: [{type:'acp',…}]`），代理调用时适配器发 `mcp/message`，桥接程序转成 `call` 交给插件执行，结果按原 `rid` 送回。因此读 diff、记疑点、MCP 调用的权限判断全在插件一侧，与常规方式一致；回复要正好包一层 `{ result: … }`，多包一层适配器会当作失败。轮数上限由桥接程序计数，超出后工具返回错误，插件再不带工具问一次收尾。
+
+**隔离措施：**
+
+| 措施 | 说明 |
+|---|---|
+| 命令不来自配置 | 要启动什么只写在本机 `host.json`；插件配置里只有 `claude`/`codex` 名字，导入他人配置不会执行任意程序 |
+| 空工作目录 | 每次会话单独建一个临时目录，代理看不到仓库；代码全靠插件工具提供 |
+| Claude 禁用内置工具 | 项目 `.claude/settings.json` 里逐个 `deny` 内置工具名（`deny "*"` 会连我们的 MCP 工具一起挡掉），并 `strictMcpConfig` 阻止加载用户全局 MCP、`settingSources: ['project']`、关闭各类绕过权限的开关；凭据从 `~/.claude/.credentials.json` 复制到独立的 `CLAUDE_CONFIG_DIR` |
+| Codex 只读沙箱 | `session/set_mode read-only`，写入和联网被禁；独立的 `CODEX_HOME`。每次会话前从 `~/.codex` 同步 `config.toml` 与 `auth.json`。用户自己写的 `model_catalog_json` 原样尊重（相对路径改为按 `~/.codex` 解析的绝对路径——会话工作目录是空目录，相对路径在那里解析会找不到文件）；没写就不自动添加。自定义模型不在 Codex 内置模型表中时，Codex 会打印 `Model metadata for ... not found` 并退回兜底元数据 |
+| 权限请求 | 只放行插件自己的工具，其余一律拒绝；Codex 的 MCP 审批不带工具名，靠 `_meta.is_mcp_tool_approval` 识别 |
+| 访问白名单 | manifest 的 `allowed_origins` 只含登记的插件 ID |
+
+**已接受的风险：**
+- Codex 的只读沙箱仍可**读取本机任意文件**，也能运行只读命令，插件无从察觉。会话在空临时目录里启动，但读文件不受这个目录限制；电脑上有不能给模型看的数据时，不应使用 Codex 代理。
+- 用 Claude 套餐额度跑自动化属于条款灰色地带，可能被封号。
+- 代理比接口调用慢、更耗额度，且无法预热（预热会自动跳过）。
 
 ## 9. 性能
 
