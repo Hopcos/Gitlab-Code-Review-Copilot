@@ -48,3 +48,41 @@ describe('图片', () => {
     expect(fitHistory([], [[m]], [], { ...llm, contextWindow: 20_000, maxOutputTokens: 8000 }).dropped).toBe(0);
   });
 });
+
+describe('网页翻译', () => {
+  it('按字符数与段数切批，保持顺序且覆盖全部', async () => {
+    const { chunkTexts } = await import('../lib/page-translate');
+    expect(chunkTexts([])).toEqual([]);
+    expect(chunkTexts(['a', 'b'])).toEqual([[0, 2]]);
+    expect(chunkTexts(['aa', 'bb', 'cc'], 4, 10)).toEqual([[0, 2], [2, 3]]);
+    expect(chunkTexts(['aa', 'bb', 'cc'], 3, 10)).toEqual([[0, 1], [1, 2], [2, 3]]);
+    expect(chunkTexts(['a', 'b', 'c'], 100, 2)).toEqual([[0, 2], [2, 3]]);
+    const all = ['x', 'y', 'z', 'w'];
+    expect(chunkTexts(all, 2, 10).flatMap(([a, b]) => all.slice(a, b))).toEqual(all);
+  });
+  it('请求换成目标语言，原文以 JSON 数组发送', async () => {
+    const { pageTranslateMessages } = await import('../lib/page-translate');
+    const m = pageTranslateMessages('en', ['你好', '世界']);
+    expect(m[0]!.content).toContain('English');
+    expect(m[0]!.content).toContain('JSON');
+    expect(m[1]!.content).toBe('["你好","世界"]');
+    expect(pageTranslateMessages('zh', ['hi'])[0]!.content).toContain('简体中文');
+  });
+  it('解析译文：普通数组、代码块、带多余文字；长度不对或不是数组时报错', async () => {
+    const { parseTranslations } = await import('../lib/page-translate');
+    expect(parseTranslations('["a","b"]', 2)).toEqual(['a', 'b']);
+    expect(parseTranslations('```json\n["a","b"]\n```', 2)).toEqual(['a', 'b']);
+    expect(parseTranslations('结果如下：\n["a","b"]\n', 2)).toEqual(['a', 'b']);
+    expect(() => parseTranslations('["a"]', 2)).toThrow('格式不对');
+    expect(() => parseTranslations('{"a":1}', 1)).toThrow('格式不对');
+    expect(() => parseTranslations('["a",1]', 2)).toThrow('格式不对');
+    expect(() => parseTranslations('not json', 1)).toThrow('格式不对');
+  });
+  it('注入页面的函数只引用页面内对象，不引用模块里的其他函数', async () => {
+    const m = await import('../lib/page-translate');
+    for (const fn of [m.pageCollectTexts, m.pageApplyTexts, m.pageRestoreTexts]) {
+      const src = fn.toString();
+      expect(src).not.toMatch(/\b(undoTr|trGlobal|chunkTexts|parseTranslations|pageTranslateMessages)\b/);
+    }
+  });
+});

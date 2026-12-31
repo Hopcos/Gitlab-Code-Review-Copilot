@@ -11,7 +11,8 @@ import { PORT, type PageEvent, type PageRequest, type PostResult } from '../../l
 import { loadHeadSha, loadMr, type IndexedFile, type MrIndex } from '../../lib/mr';
 import { createFetcher } from '../../lib/net';
 import { lineUrl, type JumpResult, type JumpTarget, type Loc } from '../../lib/page';
-import { acpToolNote, guidePrompt, ISSUES_PROMPT, REVIEW_FIRST_NOTE, webSystem } from '../../lib/prompts';
+import { acpToolNote, guidePrompt, ISSUES_PROMPT, PAGE_ANSWER_PROMPT, REVIEW_FIRST_NOTE, webSystem } from '../../lib/prompts';
+import { chunkTexts, pageApplyTexts, pageCollectTexts, pageRestoreTexts, pageTranslateMessages, parseTranslations } from '../../lib/page-translate';
 import { linksIn, readRef, refKey, refMessages, suggestPages, type RefItem, type RefState } from '../../lib/refs';
 import { translateMessages, type Target } from '../../lib/translate';
 import { commentMessages, emptyReview, escapeQuickActions, FINDING_TOOL, findingsText, isHidden, nextUnviewed, notePosition, recordFindings, setViewed, viewState, type Finding, type FindingStatus, type Review } from '../../lib/review';
@@ -23,7 +24,7 @@ import { pageAttacher, pageHeader, readPage, siteOf, siteOrigin, type PageSnapsh
 export interface ToolRun { id: string; name: string; label?: string; detail: string; state: 'running' | 'ok' | 'error' }
 /** 等待用户确认的 MCP 调用 */
 export interface Approval { id: string; server: string; tool: string; args: string; decide: (ok: boolean) => void }
-export interface AskOptions { scope?: Scope; noJump?: boolean; title?: string; skills?: SkillConfig[]; files?: IndexedFile[]; images?: string[] }
+export interface AskOptions { scope?: Scope; noJump?: boolean; title?: string; skills?: SkillConfig[]; files?: IndexedFile[]; images?: string[]; wantPage?: boolean }
 export interface Turn {
   id: string; question: string; scopeLabel: string; scopeText: string; headSha: string;
   answer: string; reasoning: string; tools: ToolRun[]; status: 'running' | 'done' | 'stopped' | 'error';
@@ -38,6 +39,8 @@ export type Tab = 'chat' | 'findings' | 'progress' | 'translate';
 export interface Prefs { topCollapsed?: boolean; bottomCollapsed?: boolean; translateLlm?: string; pageSites?: string[] }
 export interface Translation { source: string; output: string; target: Target; busy: boolean; error?: string }
 export type Translated = Pick<Translation, 'source' | 'output' | 'target'>;
+/** 网页翻译：原地替换当前网页文字后的状态，按当前会话记一份（不写入磁盘）。 */
+export interface PageTranslation { lang: 'zh' | 'en'; busy: boolean; done: number; total: number }
 const HISTORY_MAX = 20;
 export interface Session {
   /** ref 为空表示通用对话，此时 site 是域名（浏览器内置页面等为空字符串） */
@@ -73,6 +76,9 @@ class Store {
   toast = '';
   prefs: Prefs = {};
   translation: Translation = { source: '', output: '', target: 'auto', busy: false };
+  /** 当前网页的翻译状态；tabId 与 url 标识所属页面，切到别的页面时按钮按它判断 */
+  pageTr: (PageTranslation & { tabId: number; url: string }) | null = null;
+  private pageTrAbort?: AbortController;
   /** 最近的翻译，最新的在前 */
   history: Translated[] = [];
   viewer: { images: string[]; index: number } | null = null;
@@ -124,22 +130,18 @@ class Store {
   stopTranslate() { this.translating?.abort(); }
   async translate() {
     const { source, target } = this.translation;
-    const llm = this.config.llms.find((l) => l.id === this.prefs.translateLlm) ?? this.llm;
+    const llm = this.translateLlm();
     if (!source.trim()) return;
     if (!llm) return this.say('请先配置 LLM');
     if (isPlaceholder(llm.apiKey)) return this.say(`请先填写 LLM「${llm.name}」的密钥`);
     this.translating?.abort();
     const abort = (this.translating = new AbortController());
     this.setTranslation({ output: '', error: undefined, busy: true });
-    let output = '';
     try {
-      const messages = translateMessages(this.config.prompts.translate, source, target);
-      const maxTokens = Math.min(llm.maxOutputTokens, llm.contextWindow - totalTokens(messages) - 4096);
-      if (maxTokens < 256) throw new Error('原文过长，超出模型上下文上限');
-      const r = await streamChat(llm, { messages, maxTokens, signal: abort.signal, onDelta: (d) => { if (d.content && abort === this.translating) { output += d.content; this.translation.output = output; this.emitSoon(); } } });
+      const r = await this.runTranslation(llm, target, source, abort.signal, (output) => { if (abort === this.translating) { this.translation.output = output; this.emitSoon(); } });
       if (abort !== this.translating) return;
-      this.setTranslation({ output: r.content, busy: false, error: !r.content ? 'LLM 没有返回内容，请重试' : r.finish === 'length' ? '达到长度上限，译文可能不完整' : undefined });
-      if (r.content) this.remember({ source, output: r.content, target });
+      this.setTranslation({ output: r.text, busy: false, error: r.truncated ? '达到长度上限，译文可能不完整' : undefined });
+      this.remember({ source, output: r.text, target });
     } catch (e) {
       if (abort === this.translating) this.setTranslation({ busy: false, error: abort.signal.aborted ? undefined : errText(e) });
     }
@@ -225,6 +227,13 @@ class Store {
     if (!sameTab || reconnect || !ref) { this.port?.disconnect(); this.port = null; if (!sameTab || !ref) { this.loc = null; this.pinned = null; } }
     const page = !ref && site ? { url: tab!.url!, title: tab!.title ?? '' } : null;
     const moved = page?.url !== this.page?.url || page?.title !== this.page?.title;
+    // 页面跳转或刷新后，已替换的文字不复存在：若正在翻译则停止（只按地址、标签页判断）
+    if ((page?.url !== this.page?.url || !sameTab) && this.pageTr) {
+      const tr = this.pageTr;
+      this.pageTr = null;
+      if (tr.busy) this.pageTrAbort?.abort();
+      this.emit();
+    }
     this.page = page;
     if (key !== this.current?.key) {
       this.pinned = null; this.scopeMode = 'auto';
@@ -539,10 +548,81 @@ class Store {
     if (!(await chrome.permissions.request({ origins: [siteOrigin(page.url)] }))) return this.say('未授权读取该网站');
     this.setPrefs({ pageSites: [...others, site] });
   }
+  /** 翻译模型：翻译页单独选的优先，否则跟随对话模型。 */
+  private translateLlm(): LlmConfig | undefined { return this.config.llms.find((l) => l.id === this.prefs.translateLlm) ?? this.llm; }
+  /** 跑一段翻译提示词；返回完整译文与是否被长度截断。 */
+  private async runTranslation(llm: LlmConfig, target: Target, text: string, signal: AbortSignal, onDelta: (t: string) => void): Promise<{ text: string; truncated: boolean }> {
+    if (isPlaceholder(llm.apiKey)) throw new Error(`请先填写 LLM「${llm.name}」的密钥`);
+    const messages = translateMessages(this.config.prompts.translate, text, target);
+    const maxTokens = Math.min(llm.maxOutputTokens, llm.contextWindow - totalTokens(messages) - 4096);
+    if (maxTokens < 256) throw new Error('原文过长，超出模型上下文上限');
+    let out = '';
+    const r = await streamChat(llm, { messages, maxTokens, signal, onDelta: (d) => { if (d.content) { out += d.content; onDelta(out); } } });
+    if (!r.content) throw new Error('LLM 没有返回内容，请重试');
+    return { text: r.content, truncated: r.finish === 'length' };
+  }
+  /** 当前网页是否正在翻译。 */
+  get pageTrHere(): PageTranslation | null { return this.pageTr && this.page && this.pageTr.tabId === this.tabId && this.pageTr.url === this.page.url ? this.pageTr : null; }
+  /**
+   * 把当前网页文字原地翻译为英/中文。翻译中再点则停止并还原；已翻译过再点会先还原原文，
+   * 再把此刻页面上的内容（如 SPA 切换后的新题目）重新收集并翻译。
+   */
+  async translatePage(lang: 'zh' | 'en') {
+    const s = this.current, page = this.page, tabId = this.tabId;
+    if (!s || s.ref || !page || tabId == null) return;
+    const here = this.pageTrHere;
+    if (here?.busy) { this.pageTrAbort?.abort(); this.pageTr = null; this.emit(); return; }
+    const llm = this.translateLlm();
+    if (!llm) return this.say('请先配置 LLM');
+    if (isPlaceholder(llm.apiKey)) return this.say(`请先填写 LLM「${llm.name}」的密钥`);
+    if (!(await chrome.permissions.contains({ origins: [siteOrigin(page.url)] }))) return this.say('没有读取该网站的权限，请先勾选「带上本页」');
+    this.pageTrAbort?.abort();
+    const url = page.url, abort = (this.pageTrAbort = new AbortController());
+    // 只记录正在进行的翻译，供按钮显示进度与停止
+    const set = (p: Partial<PageTranslation>) => {
+      if (abort !== this.pageTrAbort) return;
+      const base: PageTranslation = this.pageTrHere ?? { busy: true, done: 0, total: 0, lang };
+      this.pageTr = { ...base, tabId, url, lang, ...p };
+      this.emit();
+    };
+    set({ busy: true, done: 0, total: 0, lang });
+    try {
+      const got = await chrome.scripting.executeScript({ target: { tabId }, func: pageCollectTexts });
+      const texts = (got[0]?.result as { texts?: string[] } | undefined)?.texts ?? [];
+      if (!texts.length) throw new Error('没有读到可翻译的文字');
+      const chunks = chunkTexts(texts);
+      if (abort !== this.pageTrAbort) return;
+      set({ total: chunks.length });
+      for (let n = 0; n < chunks.length; n++) {
+        const [a, b] = chunks[n]!;
+        const msgs = pageTranslateMessages(lang, texts.slice(a, b));
+        const maxTokens = Math.min(llm.maxOutputTokens, llm.contextWindow - totalTokens(msgs) - 4096);
+        if (maxTokens < 256) throw new Error('页面文字过长，超出模型上下文上限');
+        const r = await streamChat(llm, { messages: msgs, maxTokens, signal: abort.signal });
+        abort.signal.throwIfAborted();
+        if (!r.content) throw new Error('LLM 没有返回内容，请重试');
+        const vals = parseTranslations(r.content, b - a);
+        const applied = await chrome.scripting.executeScript({ target: { tabId }, func: pageApplyTexts, args: [a, vals] });
+        if (!(applied[0]?.result as { ok?: boolean } | undefined)?.ok) throw new Error('页面已切换或刷新，请重试');
+        set({ done: n + 1 });
+      }
+      // 完成：清除状态，按钮回到「译成英文」「译成中文」，再次点击可翻译页面上更新后的内容
+      if (abort === this.pageTrAbort) { this.pageTr = null; this.emit(); }
+    } catch (e) {
+      if (abort !== this.pageTrAbort) return;
+      this.pageTr = null; this.emit();
+      if (!abort.signal.aborted) this.say(errText(e));
+      try { await chrome.scripting.executeScript({ target: { tabId }, func: pageRestoreTexts }); } catch { /* 页面已关闭或跳转 */ }
+    } finally { if (abort === this.pageTrAbort) this.pageTrAbort = undefined; }
+  }
+  /** 答题：把当前页面（题目）交给模型作答，始终带上页面内容，不依赖「带上本页」开关。 */
+  answerPage() {
+    this.ask(PAGE_ANSWER_PROMPT, { title: '答题', wantPage: true });
+  }
   private askWeb(s: Session, question: string, o: AskOptions) {
     if (!this.llm) return this.say('请先配置 LLM');
     const skills = o.skills ?? [];
-    void this.run(s, { question, scopeLabel: '', scopeText: skills.length ? `请同时遵循以下团队规范：\n${skillText(skills)}` : '', skills: skills.map((x) => x.name), files: [], title: o.title, images: o.images, wantPage: this.pageOn });
+    void this.run(s, { question, scopeLabel: '', scopeText: skills.length ? `请同时遵循以下团队规范：\n${skillText(skills)}` : '', skills: skills.map((x) => x.name), files: [], title: o.title, images: o.images, wantPage: o.wantPage ?? this.pageOn });
   }
 
   ask(question: string, o: AskOptions = {}) {

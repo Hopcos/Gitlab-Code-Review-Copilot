@@ -102,6 +102,14 @@ async function mockLlm(req, res) {
   const send = (delta, finish) => res.write(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: finish ?? null }] })}\n\n`);
   const end = () => { res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 1234, completion_tokens: 56, prompt_tokens_details: { cached_tokens: 1000 } } })}\n\ndata: [DONE]\n\n`); res.end(); };
   if (body.max_tokens === 1) { send({ content: 'x' }, 'length'); return end(); }
+  if (body.messages[0].content.includes('专业的网页翻译')) {
+    // 网页翻译：按 JSON 数组逐段返回「译：原文」
+    const list = JSON.parse(q);
+    if (list.some((s) => s.includes('WAITALL'))) { send({ content: '["部分翻译' }); return; } // 不结束，等客户端停止
+    if (list.some((s) => s.includes('BADCOUNT'))) { send({ content: '["只有一段"]' }, 'stop'); return end(); }
+    send({ content: JSON.stringify(list.map((s) => `译:${s}`)) }, 'stop'); return end();
+  }
+  if (body.messages[0].content.includes('研发团队的助手') && q.includes('题库或考试页面')) { send({ content: '**1.** 选 B：3+5=8。' }, 'stop'); return end(); }
   if (body.messages[0].content.includes('专业翻译')) {
     if (q === 'WAIT') { send({ content: '部分' }); return; }
     send({ content: `**译文** ${q}\n第二行\n\n![远程](https://evil.example/t.png)` }, 'stop'); return end();
@@ -158,7 +166,12 @@ const server = createServer({ key: readFileSync(join(tmp, 'k.pem')), cert: readF
   const site = req.headers.host.match(/^(docs|wiki)\./)?.[1];
   if (site) {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-    return res.end(`<!doctype html><title>${site} 页面 ${u.pathname}</title><h1>发布流程 ${u.pathname}</h1><p id="pick">周四冻结代码</p><div style="display:none">隐藏内容</div><input type="password" value="页面密码"><input value="输入框内容">`);
+    // 页面翻译测试用：/tr 带题目、代码块、标记不翻译的元素；?case=wait / case=bad 触发模拟翻译失败或挂起
+    const kase = u.searchParams.get('case');
+    const extra = u.pathname.startsWith('/tr')
+      ? `<p class="q">1. 3+5 等于几？</p><p><code>const a = 1;</code> 解释这行</p><p translate="no">品牌名不译</p>${kase === 'wait' ? '<p>WAITALL</p>' : kase === 'bad' ? '<p>BADCOUNT</p>' : ''}<span style="display:none">隐藏译文</span>`
+      : '';
+    return res.end(`<!doctype html><title>${site} 页面 ${u.pathname}</title><h1>发布流程 ${u.pathname}</h1><p id="pick">周四冻结代码</p>${extra}<div style="display:none">隐藏内容</div><input type="password" value="页面密码"><input value="输入框内容">`);
   }
   if (u.pathname === '/mock-llm/v1/chat/completions') return void mockLlm(req, res);
   if (u.pathname === '/mcp') return void mockMcp(req, res);
@@ -877,6 +890,51 @@ async function webChat(b) {
   const last = req();
   check(last.tool_choice === 'none' && last.messages.at(-1).content.includes('查找次数已用完'), '到上限后要求直接作答');
   check((await panel.locator('.turn').last().textContent()).includes('查找次数已到上限'), '回答上注明到达上限');
+  // 「答题」按钮：出现在快捷栏，点击后无需在输入框写问题，始终带上页面内容
+  check((await panel.locator('.bar .quick').getByRole('button', { name: '答题' }).count()) === 1, '勾选带上本页后显示答题按钮');
+  check((await panel.locator('.page-tr').getByRole('button', { name: '译成英文' }).count()) === 1, '勾选带上本页后显示网页翻译按钮');
+  await panel.getByRole('button', { name: '答题' }).click();
+  await turns(3);
+  const ans = users().at(-1);
+  check(ans.includes('问题：') && ans.includes('题库或考试页面') && (ans.includes('发布流程 /a') || ans.includes('见上文')), `答题应带上页面内容：${ans.slice(0, 160)}`);
+  check((await panel.locator('.turn').last().locator('.q').textContent()).includes('答题'), '问题标题标为答题');
+
+  // 网页翻译：原地替换左侧页面文字，可还原
+  await mr.goto(`${DOCS}/tr`);
+  await panel.locator('.composer .where', { hasText: '/tr' }).waitFor();
+  await panel.locator('.page-tr').getByRole('button', { name: '译成英文' }).click();
+  await until(async () => (await mr.locator('h1').textContent()) === '译:发布流程 /tr', '网页文字被替换为译文');
+  check((await mr.locator('#pick').textContent()) === '译:周四冻结代码' && (await mr.locator('.q').textContent()) === '译:1. 3+5 等于几？', '段落逐段翻译');
+  check((await mr.locator('code').textContent()) === 'const a = 1;' && (await mr.locator('[translate=no]').textContent()) === '品牌名不译', '代码块和不翻译元素保持原样');
+  check((await mr.locator('input[type=password]').getAttribute('value')) === '页面密码' && (await mr.title()) === 'docs 页面 /tr', '不碰输入框与标题');
+  const pt = llmLog.findLast((x) => String(x.body.messages?.[0]?.content ?? '').includes('专业的网页翻译'))?.body;
+  const sentTexts = JSON.parse(pt.messages[1].content);
+  check(pt.messages[0].content.includes('目标语言：English') && sentTexts.includes('周四冻结代码'), '网页翻译发给模型');
+  check(!sentTexts.some((s) => s.includes('隐藏译文') || s.includes('隐藏内容')), '隐藏内容不翻译');
+  check(sentTexts.includes('解释这行') && !sentTexts.some((s) => s.includes('const a = 1')), '跳过代码但翻译相邻文字');
+  // 完成后按钮不变回「还原原文」，仍是两个翻译按钮
+  check(await panel.locator('.page-tr').getByRole('button', { name: '译成英文' }).isVisible() && await panel.locator('.page-tr').getByRole('button', { name: '译成中文' }).isVisible(), '完成后仍显示两个翻译按钮');
+  check(!(await panel.getByRole('button', { name: '还原原文' }).count()), '不显示还原原文');
+  // 页面内容变了（模拟 SPA 切到下一题，地址不变）：再次点「译成英文」先还原原文，再翻译新内容
+  await mr.evaluate(() => { document.querySelector('h1').textContent = '第二题 发布流程'; document.querySelector('#pick').textContent = '周五发布代码'; });
+  await panel.locator('.page-tr').getByRole('button', { name: '译成英文' }).click();
+  await until(async () => (await mr.locator('h1').textContent()) === '译:第二题 发布流程', '翻译更新后的内容');
+  check((await mr.locator('#pick').textContent()) === '译:周五发布代码', '新内容逐段翻译');
+  check((await mr.locator('code').textContent()) === 'const a = 1;', '已翻译过的内容不会叠加翻译');
+  // 翻译中停止：页面恢复原文，按钮回到两个翻译按钮
+  await mr.evaluate(() => { const p = document.createElement('p'); p.textContent = 'WAITALL'; document.body.append(p); });
+  // 翻译中停止：页面不残留半截译文，按钮回到可翻译状态
+  await panel.locator('.page-tr').getByRole('button', { name: '译成英文' }).click();
+  await panel.locator('.page-tr').getByRole('button', { name: /翻译中/ }).waitFor();
+  await panel.locator('.page-tr').getByRole('button', { name: /停止/ }).click();
+  await panel.locator('.page-tr').getByRole('button', { name: '译成英文' }).waitFor();
+  await until(async () => (await mr.locator('h1').textContent()) === '第二题 发布流程', '停止后还原为原文');
+  // 失败时还原并提示：模型段数对不上，页面不留半截译文
+  await mr.evaluate(() => { document.querySelector('p:last-of-type').textContent = 'BADCOUNT'; });
+  await panel.locator('.page-tr').getByRole('button', { name: '译成英文' }).click();
+  await panel.locator('.toast').filter({ hasText: '翻译结果格式不对' }).waitFor();
+  check((await mr.locator('h1').textContent()) === '第二题 发布流程', '失败后页面保持原样');
+  check((await panel.locator('.page-tr').getByRole('button', { name: '译成英文' }).count()) === 1, '失败后仍可重试');
   check(!errors.length, `页面报错：${errors.join('；')}`);
 }
 

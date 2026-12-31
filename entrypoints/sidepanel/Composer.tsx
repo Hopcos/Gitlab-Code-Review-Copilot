@@ -20,6 +20,21 @@ const PAGE_QUICK: { name: string; q: string }[] = [
   { name: '要点与待办', q: '从这个页面提取结论、待办和需要注意的事项，没有的项不写。' },
   { name: '解释选中内容', q: '解释我在页面上选中的文字；没有选中内容就说明。' },
 ];
+/** 网页翻译按钮：翻译中显示进度并可点击停止；其余时间始终显示两个翻译按钮（不会变成「还原原文」）。 */
+function PageTranslate({ busy }: { busy: boolean }) {
+  const tr = store.pageTrHere;
+  if (tr?.busy) return (
+    <span className="page-tr" role="group" aria-label="网页翻译">
+      <button title="停止并还原" onClick={() => void store.translatePage(tr.lang)}>翻译中 {tr.done}/{tr.total}，点此停止</button>
+    </span>
+  );
+  return (
+    <span className="page-tr" role="group" aria-label="网页翻译">
+      <button disabled={busy} title="把本页文字原地翻译为英文" onClick={() => void store.translatePage('en')}>译成英文</button>
+      <button disabled={busy} title="把本页文字原地翻译为中文" onClick={() => void store.translatePage('zh')}>译成中文</button>
+    </span>
+  );
+}
 const base = (p: string) => p.split('/').pop()!;
 const MAX_IMAGES = 6, IMAGE_ONLY = '请结合图片回答。';
 
@@ -74,7 +89,8 @@ export function Composer({ s }: { s: Session }) {
     } catch { store.say('图片无法读取'); }
   };
   const folded = !!store.prefs.bottomCollapsed;
-  // 没有快捷按钮时，发送按钮放在输入框旁
+  const webPage = web && pageOn;
+  // 没有快捷按钮、也没有在翻译网页时，发送按钮放在输入框旁
   const inline = folded || !quicks.length;
   const action = busy ? <button className="primary" onClick={() => store.stop()}>停止</button> : <button className="primary" disabled={!ready} onClick={send}>发送</button>;
   const avail = (k: Scope) => k === 'mr' || (k === 'selection' ? !!loc?.selection : !!loc);
@@ -85,8 +101,9 @@ export function Composer({ s }: { s: Session }) {
           {store.page ? <>
             <label className="small" title="打开后，每次提问时读取本页文字和选中内容并发给 LLM。按网站记住"><input type="checkbox" checked={pageOn} onChange={() => void store.togglePage()} /> 带上本页</label>
             <span className="where ellipsis" title={store.page.url}>{store.page.title || s.site}</span>
+            {webPage && <PageTranslate busy={busy} />}
           </> : <span className="where">本页不支持读取内容</span>}
-          {quicks.length > 0 && <span className="end"><button className="fold" aria-expanded={!folded} title={folded ? '展开快捷按钮' : '收起快捷按钮'} onClick={() => store.setPrefs({ bottomCollapsed: !folded })}>{folded ? '▴ 展开' : '▾ 收起'}</button></span>}
+          {(quicks.length > 0 || folded) && <span className="end"><button className="fold" aria-expanded={!folded} title={folded ? '展开快捷按钮' : '收起快捷按钮'} onClick={() => store.setPrefs({ bottomCollapsed: !folded })}>{folded ? '▴ 展开' : '▾ 收起'}</button></span>}
         </div>
       ) : <>
         <div className="scopes" role="group" aria-label="提问范围">
@@ -150,6 +167,7 @@ export function Composer({ s }: { s: Session }) {
       {!inline && <div className="bar">
         <div className="quick">
           {quicks.map((q) => <button key={q.name} disabled={busy} onClick={() => quick(q.q)}>{q.name}</button>)}
+          {webPage && <button disabled={busy} title="根据本页题目给出答案，始终带上本页内容" onClick={() => store.answerPage()}>答题</button>}
           {!web && <button disabled={busy} title="说明改动意图、建议阅读顺序和重点" onClick={() => store.guide()}>生成导读</button>}
           {!!s.refs?.length && <button disabled={busy} title="逐条核对参考资料中的要求" onClick={() => store.ask(COMPARE_PROMPT, { scope: 'mr', noJump: true, title: '需求对照' })}>需求对照</button>}
         </div>
