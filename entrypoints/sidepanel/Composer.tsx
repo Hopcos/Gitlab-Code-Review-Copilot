@@ -20,18 +20,16 @@ const PAGE_QUICK: { name: string; q: string }[] = [
   { name: '要点与待办', q: '从这个页面提取结论、待办和需要注意的事项，没有的项不写。' },
   { name: '解释选中内容', q: '解释我在页面上选中的文字；没有选中内容就说明。' },
 ];
-/** 网页翻译按钮：翻译中显示进度并可点击停止；其余时间始终显示两个翻译按钮（不会变成「还原原文」）。 */
+/** 网页翻译按钮：译英、译中始终显示；「还原」直接恢复原文，不请求模型；翻译中显示进度并可停止。 */
 function PageTranslate({ busy }: { busy: boolean }) {
   const tr = store.pageTrHere;
-  if (tr?.busy) return (
-    <span className="page-tr" role="group" aria-label="网页翻译">
-      <button title="停止并还原" onClick={() => void store.translatePage(tr.lang)}>翻译中 {tr.done}/{tr.total}，点此停止</button>
-    </span>
-  );
   return (
     <span className="page-tr" role="group" aria-label="网页翻译">
-      <button disabled={busy} title="把本页文字原地翻译为英文" onClick={() => void store.translatePage('en')}>译成英文</button>
-      <button disabled={busy} title="把本页文字原地翻译为中文" onClick={() => void store.translatePage('zh')}>译成中文</button>
+      <button disabled={busy || !!tr?.busy} title="把本页文字原地翻译为英文" onClick={() => void store.translatePage('en')}>译英</button>
+      <button disabled={busy || !!tr?.busy} title="把本页文字原地翻译为中文" onClick={() => void store.translatePage('zh')}>译中</button>
+      {tr?.busy
+        ? <button title="停止并还原" onClick={() => void store.restorePage()}>停止 {tr.done}/{tr.total}</button>
+        : <button disabled={busy || !tr?.applied} title={tr?.applied ? '把网页文字还原为原文，不请求模型' : '页面没有被翻译时无需还原'} onClick={() => void store.restorePage()}>还原</button>}
     </span>
   );
 }

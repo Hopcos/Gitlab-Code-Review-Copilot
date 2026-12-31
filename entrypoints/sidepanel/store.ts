@@ -40,7 +40,7 @@ export interface Prefs { topCollapsed?: boolean; bottomCollapsed?: boolean; tran
 export interface Translation { source: string; output: string; target: Target; busy: boolean; error?: string }
 export type Translated = Pick<Translation, 'source' | 'output' | 'target'>;
 /** 网页翻译：原地替换当前网页文字后的状态，按当前会话记一份（不写入磁盘）。 */
-export interface PageTranslation { lang: 'zh' | 'en'; busy: boolean; done: number; total: number }
+export interface PageTranslation { lang: 'zh' | 'en'; busy: boolean; done: number; total: number; applied?: boolean }
 const HISTORY_MAX = 20;
 export interface Session {
   /** ref 为空表示通用对话，此时 site 是域名（浏览器内置页面等为空字符串） */
@@ -578,14 +578,14 @@ class Store {
     if (!(await chrome.permissions.contains({ origins: [siteOrigin(page.url)] }))) return this.say('没有读取该网站的权限，请先勾选「带上本页」');
     this.pageTrAbort?.abort();
     const url = page.url, abort = (this.pageTrAbort = new AbortController());
-    // 只记录正在进行的翻译，供按钮显示进度与停止
+    // 记录翻译进度与完成态（完成后保留，供「还原」使用）
     const set = (p: Partial<PageTranslation>) => {
       if (abort !== this.pageTrAbort) return;
       const base: PageTranslation = this.pageTrHere ?? { busy: true, done: 0, total: 0, lang };
       this.pageTr = { ...base, tabId, url, lang, ...p };
       this.emit();
     };
-    set({ busy: true, done: 0, total: 0, lang });
+    set({ busy: true, done: 0, total: 0, lang, applied: false });
     try {
       const got = await chrome.scripting.executeScript({ target: { tabId }, func: pageCollectTexts });
       const texts = (got[0]?.result as { texts?: string[] } | undefined)?.texts ?? [];
@@ -606,14 +606,24 @@ class Store {
         if (!(applied[0]?.result as { ok?: boolean } | undefined)?.ok) throw new Error('页面已切换或刷新，请重试');
         set({ done: n + 1 });
       }
-      // 完成：清除状态，按钮回到「译成英文」「译成中文」，再次点击可翻译页面上更新后的内容
-      if (abort === this.pageTrAbort) { this.pageTr = null; this.emit(); }
+      // 完成：保留状态，使「还原」可用；再次点「译英」「译中」会先还原再翻译页面新内容
+      if (abort === this.pageTrAbort) set({ busy: false, applied: true });
     } catch (e) {
       if (abort !== this.pageTrAbort) return;
       this.pageTr = null; this.emit();
       if (!abort.signal.aborted) this.say(errText(e));
       try { await chrome.scripting.executeScript({ target: { tabId }, func: pageRestoreTexts }); } catch { /* 页面已关闭或跳转 */ }
     } finally { if (abort === this.pageTrAbort) this.pageTrAbort = undefined; }
+  }
+  /** 直接还原网页原文：不请求模型，只把已写入的译文按记录的原文写回。翻译中也调用它来停止。 */
+  async restorePage() {
+    const tabId = this.tabId;
+    if (!this.pageTrHere && !this.pageTrAbort) return;
+    this.pageTrAbort?.abort();
+    this.pageTr = null;
+    this.emit();
+    if (tabId == null) return;
+    try { await chrome.scripting.executeScript({ target: { tabId }, func: pageRestoreTexts }); } catch { /* 页面已关闭或跳转 */ }
   }
   /** 答题：把当前页面（题目）交给模型作答，始终带上页面内容，不依赖「带上本页」开关。 */
   answerPage() {

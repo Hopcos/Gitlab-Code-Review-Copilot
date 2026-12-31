@@ -892,17 +892,20 @@ async function webChat(b) {
   check((await panel.locator('.turn').last().textContent()).includes('查找次数已到上限'), '回答上注明到达上限');
   // 「答题」按钮：出现在快捷栏，点击后无需在输入框写问题，始终带上页面内容
   check((await panel.locator('.bar .quick').getByRole('button', { name: '答题' }).count()) === 1, '勾选带上本页后显示答题按钮');
-  check((await panel.locator('.page-tr').getByRole('button', { name: '译成英文' }).count()) === 1, '勾选带上本页后显示网页翻译按钮');
+  const trBtn = (name) => panel.locator('.page-tr').getByRole('button', { name, exact: true });
+  check((await trBtn('译英').count()) === 1 && (await trBtn('译中').count()) === 1 && (await trBtn('还原').count()) === 1, '勾选带上本页后显示译英、译中、还原三个按钮');
+  check(await trBtn('还原').isDisabled(), '未翻译时还原不可用');
   await panel.getByRole('button', { name: '答题' }).click();
   await turns(3);
   const ans = users().at(-1);
   check(ans.includes('问题：') && ans.includes('题库或考试页面') && (ans.includes('发布流程 /a') || ans.includes('见上文')), `答题应带上页面内容：${ans.slice(0, 160)}`);
   check((await panel.locator('.turn').last().locator('.q').textContent()).includes('答题'), '问题标题标为答题');
 
-  // 网页翻译：原地替换左侧页面文字，可还原
+  // 网页翻译：原地替换左侧页面文字
   await mr.goto(`${DOCS}/tr`);
   await panel.locator('.composer .where', { hasText: '/tr' }).waitFor();
-  await panel.locator('.page-tr').getByRole('button', { name: '译成英文' }).click();
+  check(await trBtn('还原').isDisabled(), '新页面未翻译，还原不可用');
+  await trBtn('译英').click();
   await until(async () => (await mr.locator('h1').textContent()) === '译:发布流程 /tr', '网页文字被替换为译文');
   check((await mr.locator('#pick').textContent()) === '译:周四冻结代码' && (await mr.locator('.q').textContent()) === '译:1. 3+5 等于几？', '段落逐段翻译');
   check((await mr.locator('code').textContent()) === 'const a = 1;' && (await mr.locator('[translate=no]').textContent()) === '品牌名不译', '代码块和不翻译元素保持原样');
@@ -912,29 +915,37 @@ async function webChat(b) {
   check(pt.messages[0].content.includes('目标语言：English') && sentTexts.includes('周四冻结代码'), '网页翻译发给模型');
   check(!sentTexts.some((s) => s.includes('隐藏译文') || s.includes('隐藏内容')), '隐藏内容不翻译');
   check(sentTexts.includes('解释这行') && !sentTexts.some((s) => s.includes('const a = 1')), '跳过代码但翻译相邻文字');
-  // 完成后按钮不变回「还原原文」，仍是两个翻译按钮
-  check(await panel.locator('.page-tr').getByRole('button', { name: '译成英文' }).isVisible() && await panel.locator('.page-tr').getByRole('button', { name: '译成中文' }).isVisible(), '完成后仍显示两个翻译按钮');
-  check(!(await panel.getByRole('button', { name: '还原原文' }).count()), '不显示还原原文');
-  // 页面内容变了（模拟 SPA 切到下一题，地址不变）：再次点「译成英文」先还原原文，再翻译新内容
+  // 完成后译英、译中始终可见，还原可用
+  check(await trBtn('译英').isVisible() && await trBtn('译中').isVisible() && await trBtn('还原').isEnabled(), '完成后三个按钮仍在，还原可用');
+  // 「还原」直接还原，不请求模型
+  const callsBefore = llmLog.length;
+  await trBtn('还原').click();
+  await until(async () => (await mr.locator('h1').textContent()) === '发布流程 /tr' && (await mr.locator('#pick').textContent()) === '周四冻结代码', '还原原文');
+  check(llmLog.length === callsBefore, '还原不请求模型');
+  check(await trBtn('还原').isDisabled(), '还原后不可再点');
+  // 页面内容变了（模拟 SPA 切到下一题，地址不变）：再次点「译英」先还原原文，再翻译新内容
+  await trBtn('译英').click();
+  await until(async () => (await mr.locator('h1').textContent()) === '译:发布流程 /tr', '再译一次');
   await mr.evaluate(() => { document.querySelector('h1').textContent = '第二题 发布流程'; document.querySelector('#pick').textContent = '周五发布代码'; });
-  await panel.locator('.page-tr').getByRole('button', { name: '译成英文' }).click();
+  await trBtn('译英').click();
   await until(async () => (await mr.locator('h1').textContent()) === '译:第二题 发布流程', '翻译更新后的内容');
   check((await mr.locator('#pick').textContent()) === '译:周五发布代码', '新内容逐段翻译');
   check((await mr.locator('code').textContent()) === 'const a = 1;', '已翻译过的内容不会叠加翻译');
-  // 翻译中停止：页面恢复原文，按钮回到两个翻译按钮
+  // 翻译中停止：页面恢复原文，按钮回到可翻译状态
   await mr.evaluate(() => { const p = document.createElement('p'); p.textContent = 'WAITALL'; document.body.append(p); });
-  // 翻译中停止：页面不残留半截译文，按钮回到可翻译状态
-  await panel.locator('.page-tr').getByRole('button', { name: '译成英文' }).click();
-  await panel.locator('.page-tr').getByRole('button', { name: /翻译中/ }).waitFor();
+  await trBtn('译英').click();
+  await panel.locator('.page-tr').getByRole('button', { name: /停止/ }).waitFor();
+  check(await trBtn('译中').isDisabled(), '翻译中译英、译中不可点');
   await panel.locator('.page-tr').getByRole('button', { name: /停止/ }).click();
-  await panel.locator('.page-tr').getByRole('button', { name: '译成英文' }).waitFor();
   await until(async () => (await mr.locator('h1').textContent()) === '第二题 发布流程', '停止后还原为原文');
+  await trBtn('译英').waitFor();
+  check(await trBtn('译英').isEnabled(), '停止后可再点译英');
   // 失败时还原并提示：模型段数对不上，页面不留半截译文
   await mr.evaluate(() => { document.querySelector('p:last-of-type').textContent = 'BADCOUNT'; });
-  await panel.locator('.page-tr').getByRole('button', { name: '译成英文' }).click();
+  await trBtn('译英').click();
   await panel.locator('.toast').filter({ hasText: '翻译结果格式不对' }).waitFor();
   check((await mr.locator('h1').textContent()) === '第二题 发布流程', '失败后页面保持原样');
-  check((await panel.locator('.page-tr').getByRole('button', { name: '译成英文' }).count()) === 1, '失败后仍可重试');
+  check(await trBtn('译英').isEnabled(), '失败后仍可重试');
   check(!errors.length, `页面报错：${errors.join('；')}`);
 }
 
